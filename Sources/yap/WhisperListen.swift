@@ -21,7 +21,8 @@ extension Listen {
     /// words as they're heard, and in every output format it supplies the text for lines Whisper loses.
     /// Without Apple's transcriber, live text output falls back to re-transcribing the pending audio
     /// to show Whisper's own tentative text.
-    @MainActor func runWhisper(vocabulary: [String]) async throws {
+    @MainActor func runWhisper(vocabulary terms: Vocabulary) async throws {
+        let vocabulary = terms.terms
         guard let targetFormat = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
             sampleRate: Double(WhisperKit.sampleRate),
@@ -54,10 +55,12 @@ extension Listen {
         // delayed the first line by 1–3 s. The LLM's test request doesn't hold anything up at all.
         var translatorSetup: Task<CaptionTranslator?, Never>?
         if translate != nil || correct {
-            let (locale, translate, translator, correct) = (locale, translate, translator, correct)
+            let (locale, translate, translator, correct, reading) = (locale, translate, translator, correct, reading)
             translatorSetup = Task {
                 do {
-                    return try await CaptionTranslator.make(from: locale, to: translate, backend: translator, corrects: correct)
+                    return try await CaptionTranslator.make(
+                        from: locale, to: translate, backend: translator, corrects: correct, readings: reading, vocabulary: terms
+                    )
                 } catch {
                     reportTranslatorFailure(error)
                     return nil
@@ -87,6 +90,7 @@ extension Listen {
         }
         output.preview = preview
         output.showsReading = reading
+        output.pins = terms.readings
 
         let activity: SpeechActivity
         if vad == .silero {
@@ -405,6 +409,8 @@ final class CaptionOutput {
         didSet { line.finalColor = translator == nil ? nil : 36 }
     }
     var showsReading = false
+    /// Readings pinned by the vocabulary file (一輝=かずき), used where the dictionary reads a line.
+    var pins: [String: String] = [:]
     var whisperTentative = ""
 
     private let format: OutputFormat
@@ -490,10 +496,12 @@ final class CaptionOutput {
         render()
     }
 
-    /// The reading of `text`, if it's shown and differs from the text.
-    private func reading(of text: String) -> String? {
+    /// The reading of `text`, if it's shown and differs from the text: the LLM's, when it read the
+    /// line, or else the dictionary's with the pinned readings.
+    private func reading(of text: String, llm: AlignedReading? = nil) -> String? {
         guard showsReading, JapaneseReading.hasKanji(text) else { return nil }
-        return JapaneseReading.hiragana(text)
+        if let llm, llm.text == text { return llm.reading }
+        return JapaneseReading.hiragana(text, pins: pins)
     }
 
     /// Prints the reading (yellow) of a line that just ended, and its translation (default color) once
@@ -520,8 +528,9 @@ final class CaptionOutput {
                 headed = true
                 line.printNote(note, color: color)
             }
-            let corrects = translator?.corrects ?? false
-            if !corrects, let reading = reading(of: text) {
+            // The reading waits for the LLM when the LLM reads the line, or may correct it first
+            let waitsForLLM = (translator?.corrects ?? false) || (translator?.reads ?? false)
+            if !waitsForLLM, let reading = reading(of: text) {
                 printNote(reading, color: 33)
             }
             guard let translator else { return }
@@ -529,7 +538,7 @@ final class CaptionOutput {
             if result.text != text {
                 printNote("✎ \(result.text)", color: 32)
             }
-            if corrects, let reading = reading(of: result.text) {
+            if waitsForLLM, let reading = reading(of: result.text, llm: result.reading) {
                 printNote(reading, color: 33)
             }
             if let translation = result.translation, !translation.isEmpty {
@@ -600,17 +609,32 @@ final class CaptionOutput {
         // Correct and translate the whole line, then split it into cues and share the translation out over them
         var text = heard
         var translation: String?
+        var lineReading: AlignedReading?
         if let translator {
             let result = await translator.process(heard, appleHeard: appleHeard)
             text = result.text
             translation = result.translation
+            lineReading = result.reading.flatMap { $0.text == result.text ? $0 : nil }
         }
         let cues = splitCaption(text, start: start, end: end, maxLength: maxLength)
         var translations: [String?] = Array(repeating: nil, count: cues.count)
         if let translation {
             translations = splitEvenly(translation, into: cues.count)
         }
+        // Where each cue sits in the line, to give it its share of the LLM's reading
+        let characters = Array(text)
+        var cursor = 0
         for (cue, translation) in zip(cues, translations) {
+            var cueReading = reading(of: cue.text)
+            if let lineReading, cueReading != nil {
+                let piece = Array(cue.text)
+                if let start = (cursor...max(cursor, characters.count - piece.count)).first(where: {
+                    $0 + piece.count <= characters.count && Array(characters[$0..<$0 + piece.count]) == piece
+                }) {
+                    cueReading = lineReading.reading(ofCharacters: start..<start + piece.count)
+                    cursor = start + piece.count
+                }
+            }
             let timeRange = CMTimeRange(
                 start: CMTime(seconds: cue.start, preferredTimescale: 1000),
                 end: CMTime(seconds: cue.end, preferredTimescale: 1000)
@@ -624,7 +648,7 @@ final class CaptionOutput {
                     index: segmentIndex,
                     timeRange: timeRange,
                     text: cue.text,
-                    reading: reading(of: cue.text),
+                    reading: cueReading,
                     translation: translation
                 ),
                 terminator: ""

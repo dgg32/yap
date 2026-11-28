@@ -43,7 +43,10 @@ struct Listen: AsyncParsableCommand {
     ) var fast: Bool = true
 
     @Option(
-        help: "Path to a text file of names and terms to expect, one per line (lines starting with # are ignored)."
+        help: ArgumentHelp(
+            "Path to a text file of names and terms to expect, one per line (lines starting with # are ignored).",
+            discussion: "A term can carry its reading after =, as in 一輝=かずき: --reading then reads it that way, --correct accepts fixes to it by that sound, and the LLM is told to keep it."
+        )
     ) var vocabulary: String?
 
     @Option(
@@ -80,7 +83,7 @@ struct Listen: AsyncParsableCommand {
     @Option(
         help: ArgumentHelp(
             "With --translate, which translator to use: apple (on-device) or llm (a chat model through OpenCode).",
-            discussion: "llm reads OPENCODE_API_KEY, and optionally OPENCODE_MODEL (default glm-5.3-flash), OPENCODE_BASE_URL and OPENCODE_REASONING_EFFORT, from the environment or a .env file in the current directory or ~/.config/yap/. Each line is sent with the previous few lines as context. Lines it fails on fall back to Apple's translation when its languages are installed."
+            discussion: "llm reads OPENCODE_API_KEY, and optionally OPENCODE_MODEL (default gpt-6-luna), OPENCODE_BASE_URL and OPENCODE_REASONING_EFFORT, from the environment or a .env file in the current directory or ~/.config/yap/. Each line is sent with the previous few lines as context. Lines it fails on fall back to Apple's translation when its languages are installed."
         )
     ) var translator: TranslatorBackend = .apple
 
@@ -133,7 +136,7 @@ struct Listen: AsyncParsableCommand {
     }
 
     @MainActor mutating func run() async throws {
-        var contextualStrings: [String] = []
+        var terms = Vocabulary()
         if let vocabulary {
             let contents: String
             do {
@@ -141,14 +144,12 @@ struct Listen: AsyncParsableCommand {
             } catch {
                 throw ListenError.unreadableVocabulary(vocabulary)
             }
-            contextualStrings = contents
-                .split(whereSeparator: \.isNewline)
-                .map { $0.trimmingCharacters(in: .whitespaces) }
-                .filter { !$0.isEmpty && !$0.hasPrefix("#") }
+            terms = Vocabulary(parsing: contents)
         }
+        let contextualStrings = terms.terms
 
         if engine == .whisper {
-            try await runWhisper(vocabulary: contextualStrings)
+            try await runWhisper(vocabulary: terms)
             return
         }
 

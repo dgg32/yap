@@ -23,6 +23,8 @@ final class CaptionTranslator {
         /// The line, corrected when --correct fixed something.
         var text: String
         var translation: String?
+        /// The LLM's reading of `text`, with --reading when the LLM is used; nil means the dictionary's.
+        var reading: AlignedReading?
     }
 
     private let llm: LLMTranslator?
@@ -37,15 +39,26 @@ final class CaptionTranslator {
     /// Whether lines are corrected, which changes their text after Whisper wrote them.
     var corrects: Bool { llm?.corrects ?? false }
 
+    /// Whether the LLM reads the lines (--reading), so their reading comes with the result.
+    var reads: Bool { llm?.readings ?? false }
+
     /// Translates into `target` (if any) with `backend`. With `corrects`, the LLM is used for both.
-    static func make(from source: Locale, to target: String?, backend: TranslatorBackend = .apple, corrects: Bool = false) async throws -> CaptionTranslator {
+    /// With `readings`, whenever the LLM is used it also reads each line in hiragana, in the same request.
+    /// `vocabulary` goes to the LLM: its terms, and its readings as pins.
+    static func make(
+        from source: Locale, to target: String?, backend: TranslatorBackend = .apple, corrects: Bool = false,
+        readings: Bool = false, vocabulary: Vocabulary = Vocabulary()
+    ) async throws -> CaptionTranslator {
         if backend == .apple, !corrects, let target {
             let translator = try await CaptionTranslator(llm: nil, session: appleSession(from: source, to: target))
             // The translation model loads on the first request; do that now rather than on the first caption
             _ = try? await translator.session?.translate("こんにちは")
             return translator
         }
-        let llm = LLMTranslator(config: try LLMTranslator.Config.load(), source: source, target: target, corrects: corrects)
+        let llm = LLMTranslator(
+            config: try LLMTranslator.Config.load(), source: source, target: target, corrects: corrects,
+            readings: readings, vocabulary: vocabulary
+        )
         let fallback: TranslationSession? = if let target { try? await appleSession(from: source, to: target) } else { nil }
         return CaptionTranslator(llm: llm, session: fallback)
     }
@@ -56,7 +69,10 @@ final class CaptionTranslator {
     func verify() async throws {
         guard let llm else { return }
         do {
-            _ = try await LLMTranslator(config: llm.config, source: llm.source, target: llm.target, corrects: llm.corrects).process("こんにちは")
+            _ = try await LLMTranslator(
+                config: llm.config, source: llm.source, target: llm.target, corrects: llm.corrects,
+                readings: llm.readings, vocabulary: llm.vocabulary
+            ).process("こんにちは")
         } catch let error as CaptionTranslatorError {
             throw error
         } catch {
@@ -102,9 +118,9 @@ final class CaptionTranslator {
                 let corrected = reply.corrected ?? text
                 // Without a translation the LLM was only asked to correct, or the translation came back empty
                 if reply.translation != nil || session == nil {
-                    return Result(text: corrected, translation: reply.translation)
+                    return Result(text: corrected, translation: reply.translation, reading: reply.reading)
                 }
-                return await Result(text: corrected, translation: appleTranslation(of: corrected))
+                return await Result(text: corrected, translation: appleTranslation(of: corrected), reading: reply.reading)
             } catch {
                 report(error, fallingBack: session != nil)
             }

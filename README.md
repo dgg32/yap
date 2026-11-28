@@ -4,6 +4,20 @@ A CLI for on-device speech transcription using [Speech.framework](https://develo
 
 ![Demo](https://github.com/user-attachments/assets/326de51d-5a58-4c96-9d6c-98b07e6d9e58)
 
+### Quick start
+
+Live Japanese captions of whatever your Mac is playing, with misheard words corrected and each line translated into Simplified Chinese:
+
+```bash
+git clone https://github.com/dgg32/yap.git && cd yap
+swift build -c release
+mkdir -p ~/.config/yap && echo "OPENCODE_API_KEY=oc_sk_…" >> ~/.config/yap/.env   # your OpenCode key
+
+.build/release/yap listen -l ja-JP --engine whisper --translate zh-Hans --translator llm --correct
+```
+
+The captions appear in the terminal: what Whisper heard in cyan, a corrected line in green with ✎ when the LLM fixed a word, and the translation under it. Press Ctrl+C to stop. Your terminal app needs Screen Recording permission to capture system audio (System Settings > Privacy & Security > Screen Recording, then restart the terminal), and the first run downloads the Whisper model (about 1.6 GB). Add `--reading` for a hiragana reading of each line. See [Installation](#installation) and [Live captions with LLM translation](#live-captions-with-llm-translation) for details.
+
 ### Usage
 
 ```
@@ -48,7 +62,7 @@ To update, run `git pull` and `swift build -c release` again, then repeat the co
 
 ### Live captions with LLM translation
 
-These commands caption whatever your Mac is playing in Japanese with Whisper, and translate each line into Simplified Chinese with GLM-5.3 Flash through [OpenCode](https://opencode.ai).
+These commands caption whatever your Mac is playing in Japanese with Whisper, and translate each line into Simplified Chinese with GPT-6 Luna through [OpenCode](https://opencode.ai).
 
 1. Put your OpenCode API key in a `.env` file, either in the directory you run yap from or in `~/.config/yap/.env`:
 
@@ -219,6 +233,15 @@ A vocabulary file lists names and terms to expect, one per line. Blank lines and
 
 With `--engine whisper`, the list is passed to the model as a prompt, which steers it toward these spellings. This fixes most misheard character names and invented terms. The list costs time on every line, because Whisper reads each prompt token as an extra decoding step: measured on four drama clips, final lines appeared a median 1.05 s after speech ended without a list, 1.8 s with `seiya.txt` (62 tokens) and 2.4 s with a 160-token list. Keep it to the terms that actually come out wrong, most important first: only the first 160 tokens' worth of whole terms is used, and yap says so when terms are left out. [`seiya.txt`](seiya.txt) is an example.
 
+A term can carry its reading after `=`, for names the dictionary reads wrong:
+
+```
+一輝=かずき
+円=まどか
+```
+
+Only the term goes to Whisper. The reading is pinned: `--reading` reads the term that way, `--correct` accepts a fix to it by that sound (Whisper's 和樹 → 一輝), and with `--translator llm` or `--correct` the LLM gets the whole list, with readings, as names and terms that may come up.
+
 #### Translation
 
 With `--engine whisper`, `--translate <language>` translates each finished line using Apple's on-device translation: no network, no account. Use a language code such as `en` (English), `zh-Hans` (Simplified Chinese) or `zh-Hant` (Traditional Chinese).
@@ -228,14 +251,14 @@ With `--engine whisper`, `--translate <language>` translates each finished line 
 - **SRT/VTT:** the translation is a second line in each cue. **JSON:** a `translation` field.
 - **Quality:** good for everyday sentences, weaker on character names and nuanced lines.
 
-**LLM translation.** `--translator llm` sends each finished line to a chat model instead: GLM-5.3 Flash through [OpenCode Go](https://opencode.ai) by default, about 1 s per line. Each request includes the previous four lines and their translations, and the model is told that the text comes from speech recognition. It therefore keeps track of who is speaking and what is being discussed, and it can make sense of a sentence that Whisper split across cues (すみ / ません comes out as 不好意思, not 住 / 没有). The lines leave your Mac, so use it only for audio you're comfortable sending to OpenCode.
+**LLM translation.** `--translator llm` sends each finished line to a chat model instead: GPT-6 Luna through [OpenCode Go](https://opencode.ai) by default, about 2 s per line. `OPENCODE_MODEL=glm-5.3-flash` answers sooner (about 1.4 s) and has a larger Go allowance, but reads names and context readings less reliably (see [Readings](#readings)). Each request includes the previous four lines and their translations, and the model is told that the text comes from speech recognition. It therefore keeps track of who is speaking and what is being discussed, and it can make sense of a sentence that Whisper split across cues (すみ / ません comes out as 不好意思, not 住 / 没有). The lines leave your Mac, so use it only for audio you're comfortable sending to OpenCode.
 
 - **Setup:** put your key from the [OpenCode console](https://opencode.ai/console) in a `.env` file in the directory you run yap from, or in `~/.config/yap/.env`. Shell variables override the file.
 
   ```
   OPENCODE_API_KEY=oc_sk_…
   # Optional, with their defaults:
-  OPENCODE_MODEL=glm-5.3-flash
+  OPENCODE_MODEL=gpt-6-luna
   OPENCODE_BASE_URL=https://opencode.ai/inference/go/openai/v1   # Zen credits: https://opencode.ai/inference/openai/v1
   OPENCODE_REASONING_EFFORT=low                                  # "default" leaves thinking to the model
   ```
@@ -249,16 +272,21 @@ Whisper often writes the right sound in the wrong kanji: 構成 for 更生, 公�
 
 - **Only homophones:** a correction is kept only if it reads exactly the same in hiragana as what Whisper heard. Without that check, the model sometimes "fixed" a correct word into a plausible wrong one that differs by one sound (公正 → 公平). As a result, words Whisper heard as a different sound (パオハラ for パワハラ), or a line split across cues (すみ / ません), stay as they are.
 - **Text output:** the line is printed as heard, and the corrected line appears in green under it with ✎, followed by the reading and the translation. **SRT, VTT, JSON:** the corrected text replaces the heard text.
-- **Context only looks back:** the model sees earlier lines, not later ones, so an error in the first line of a topic often stays (公正主義, before anything says the topic is rehabilitation). A `--vocabulary` file fixes such terms in Whisper itself.
+- **Context only looks back:** the model sees earlier lines, not later ones, so an error in the first line of a topic often stays (公正主義, before anything says the topic is rehabilitation). A `--vocabulary` file fixes such terms in Whisper itself, and the LLM gets its terms too.
+- **Fixes carry over:** each fix (構成 → 更生) is remembered for the session and sent with every request, so the same sound is fixed again after the line has left the four lines of context.
 - **Reviewing:** `YAP_DEBUG_FILTERS=1` logs every correction kept and every one refused, with the line before and after and what Apple heard.
 
 #### Readings
 
-With `--engine whisper`, `--reading` shows each final line again in hiragana, for example 「経緯をご説明して」 as 「けいいをごせつめいして」. The reading comes from macOS's own Japanese dictionary, with no download. Only lines with kanji get one.
+With `--engine whisper`, `--reading` shows each final line again in hiragana, for example 「経緯をご説明して」 as 「けいいをごせつめいして」. Only lines with kanji get one.
 
-- **Text output:** the reading is printed in yellow under the line once it ends, above the translation when `--translate` is used.
+- **Where it comes from:** with `--translator llm` or `--correct`, the LLM reads the line in the same request, so it adds no extra request or wait. Otherwise the reading comes from macOS's own Japanese dictionary, with no download.
+- **The dictionary** gets names, counters and words read by context wrong: 1日 as 1か, 4文目 as 4あやめ, 人気のない as にんきのない, 派遣の方 as ほう. On [`Tests/reading_golden.txt`](Tests/reading_golden.txt) (35 such cases) it gets 17 right.
+- **The LLM** gets the dictionary's reading of each kanji word and changes only the ones that are wrong in context. It got 33–34 of the 35 right with gpt-6-luna, the default, and 29–34 with glm-5.3-flash (it varies from run to run). On 80 sentences of a novel it fixed names, ages and context readings (正道 まさみち, 十八歳 じゅうはっさい, 他に ほかに) and made one or two mistakes of its own with glm-5.3-flash, none with gpt-6-luna. Its reading has to fit the line: only the kanji (and the digits next to them) may change. If it doesn't fit, the dictionary's reading is shown (`YAP_DEBUG_FILTERS=1` logs each case).
+- **Consistency:** a two-kanji word (usually a name) that the LLM read differently from the dictionary is remembered for the rest of the session and sent with each request, so it reads the same every time, even after it has left the four lines of context. Pin a name in the [vocabulary file](#vocabulary-files) to fix it from the start.
+- **Text output:** the reading is printed in yellow under the line once it ends, above the translation when `--translate` is used. When the LLM reads the line, the reading appears with the translation, about a second later.
 - **SRT/VTT:** the reading is a line below the text in each cue. **JSON:** a `reading` field.
-- **Accuracy:** names and words with several readings can come out wrong: 一輝 (かずき) as いっき, 派遣の方 (かた) as ほう. A misheard word gets the reading of what was misheard.
+- A misheard word gets the reading of what was misheard, unless `--correct` fixes it.
 
 #### Testing on a recording
 
@@ -406,6 +434,21 @@ With `YAP_DEBUG_FILTERS=1`, yap reports on stderr every Whisper line it drops an
 ```bash
 YAP_DEBUG_FILTERS=1 yap listen -l ja-JP --engine whisper --vocabulary seiya.txt --translate en 2> filters.log
 ```
+
+#### Checking readings
+
+`yap reading` (not listed in the help) reads lines of Japanese as `--reading` does, without audio:
+
+```bash
+# Score the hard cases: each line is text<TAB>expected reading
+yap reading Tests/reading_golden.txt            # the dictionary
+yap reading Tests/reading_golden.txt --llm      # the LLM, one request per line (OPENCODE_MODEL picks the model)
+
+# Diff readings over a corpus before and after a change (Tests/readings.txt is read for its originals)
+yap reading Tests/readings.txt --llm --vocabulary names.txt > after.txt
+```
+
+Read the diff by eye, not only the score: on the golden cases alone, a prompt without the dictionary's readings scored best, but on the corpus it misread about 17 ordinary words (罪 つい, 執務室 しむしつ). `swift test` also compares the dictionary's readings of the whole corpus with [`Tests/reading_snapshot.txt`](Tests/reading_snapshot.txt). It caught a change that turned 〇 into りんぐ. After an intended change, regenerate the snapshot with `YAP_UPDATE_SNAPSHOT=1 swift test --filter CorpusReadingTests` and review its diff.
 
 #### Measuring caption accuracy
 

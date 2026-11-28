@@ -11,6 +11,7 @@ import ArgumentParser
             Dictate.self,
             ListenAndDictate.self,
             MCP_Command.self,
+            ReadingCheck.self,
         ],
         defaultSubcommand: Transcribe.self
     )

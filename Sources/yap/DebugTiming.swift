@@ -119,4 +119,10 @@ enum DebugFilters {
         guard isEnabled else { return }
         FileHandle.standardError.write(Data("[filter] correction rejected (sounds different): 「\(heard)」 → 「\(corrected)」\n".utf8))
     }
+
+    /// An LLM reading (--reading) thrown away because it doesn't fit the line; the dictionary's is shown.
+    static func readingRejected(_ line: String, _ reading: String) {
+        guard isEnabled else { return }
+        FileHandle.standardError.write(Data("[filter] reading rejected (doesn't fit the line): 「\(line)」 → 「\(reading)」\n".utf8))
+    }
 }
