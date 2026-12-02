@@ -18,6 +18,16 @@ mkdir -p ~/.config/yap && echo "OPENCODE_API_KEY=oc_sk_…" >> ~/.config/yap/.en
 
 The captions appear in the terminal: what Whisper heard in cyan, a corrected line in green with ✎ when the LLM fixed a word, and the translation under it. Press Ctrl+C to stop. Your terminal app needs Screen Recording permission to capture system audio (System Settings > Privacy & Security > Screen Recording, then restart the terminal), and the first run downloads the Whisper model (about 1.6 GB). Add `--reading` for a hiragana reading of each line. See [Installation](#installation) and [Live captions with LLM translation](#live-captions-with-llm-translation) for details.
 
+### Captions in the browser
+
+```bash
+yap web
+```
+
+This opens http://localhost:8765 and starts captioning what your Mac plays: Japanese with Whisper, misheard words fixed and furigana read by the LLM, and each line translated into Simplified Chinese. Open the settings (⚙ or `S`) to change the languages, the LLM model, the Whisper model, the vocabulary or the text size, or to play a file instead of system audio. **Apply & restart** saves them in `~/.config/yap/web.json` and restarts captioning with them. Caption mode (▭ or `C`) shows only the latest lines, in large type, and ⤓ downloads the transcript.
+
+It needs the same setup as `yap listen`: an OpenCode key in `~/.config/yap/.env` for the LLM features, and Screen Recording permission for the terminal. The page only accepts connections from this Mac. Use `--port` to serve it on another port and `--no-open` to not open the browser.
+
 ### Usage
 
 ```

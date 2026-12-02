@@ -162,7 +162,13 @@ struct AlignedReading: Equatable {
             switch part.kind {
             case .kanji:
                 let known = guide.map { NSRegularExpression.escapedPattern(for: $0[run]) + "|" } ?? ""
-                pattern += "(" + known + "[ぁ-ゖゝゞー0-9０-９,，.．]+?)"
+                // The length bounds checked below, in the pattern too, so a run that would be read too
+                // short is matched again with a longer reading rather than failing the whole line:
+                // 黄色い絨毯 would otherwise take 黄色=き, the い of きいろ as the い, and fail
+                let kanjiCount = part.text.unicodeScalars.filter(JapaneseReading.isKanji).count
+                let digitCount = part.text.filter(Self.isDigit).count
+                let fewest = digitCount > 0 ? 1 : kanjiCount
+                pattern += "(" + known + "[ぁ-ゖゝゞー0-9０-９,，.．]{\(fewest),\(kanjiCount * 6 + digitCount * 5)}?)"
                 run += 1
             case .space:
                 pattern += "(\\s*)"

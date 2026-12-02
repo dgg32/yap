@@ -109,7 +109,14 @@ struct Listen: AsyncParsableCommand {
         help: "With --input, how many times faster than real time to play the file."
     ) var inputSpeed: Double = 1
 
+    @Flag(
+        help: ArgumentHelp("Write captions as JSON events, one per line, for yap web.", visibility: .hidden)
+    ) var eventStream: Bool = false
+
     func validate() throws {
+        if eventStream, outputFormat != .txt {
+            throw ValidationError("--event-stream can't be combined with --srt, --vtt or --json.")
+        }
         if translate != nil, engine != .whisper {
             throw ValidationError("--translate requires --engine whisper.")
         }
@@ -136,6 +143,7 @@ struct Listen: AsyncParsableCommand {
     }
 
     @MainActor mutating func run() async throws {
+        if eventStream { CaptionEvents.current = CaptionEvents() }
         var terms = Vocabulary()
         if let vocabulary {
             let contents: String
@@ -200,6 +208,7 @@ struct Listen: AsyncParsableCommand {
         try await analyzer.start(inputSequence: inputSequence)
 
         onInterrupt(shutdown)
+        CaptionEvents.current?.status("listening")
 
         // Stream results as they arrive
         let format = outputFormat
@@ -449,6 +458,15 @@ struct LiveLine {
     }
 
     private mutating func draw(endingLine: Bool) {
+        if let events = CaptionEvents.current {
+            if endingLine {
+                events.lineEnded(open)
+                open = ""
+            } else {
+                events.live(final: open, tentative: tentative)
+            }
+            return
+        }
         defer { fflush(stdout) }
         guard redraw else {
             if endingLine {

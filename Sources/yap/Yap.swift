@@ -10,6 +10,7 @@ import ArgumentParser
             Listen.self,
             Dictate.self,
             ListenAndDictate.self,
+            Web.self,
             MCP_Command.self,
             ReadingCheck.self,
         ],

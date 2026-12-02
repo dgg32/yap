@@ -33,7 +33,7 @@ extension Listen {
         }
         let sampleRate = Double(WhisperKit.sampleRate)
         let format = outputFormat
-        let live = format == .txt && isatty(STDOUT_FILENO) != 0
+        let live = format == .txt && (isatty(STDOUT_FILENO) != 0 || CaptionEvents.current != nil)
 
         // Start capturing first, so speech during the (possibly long) model load is buffered, not lost
         let audio = PendingAudio()
@@ -166,6 +166,7 @@ extension Listen {
         if let header = format.header(locale: locale) {
             print(header)
         }
+        CaptionEvents.current?.status("listening")
 
         /// What the last decode's own filtering removed. Reported only when the decode is used for a
         /// line, so the filter log leaves out tentative and discarded speculative decodes.
@@ -515,12 +516,26 @@ final class CaptionOutput {
         endedLines += 1
         let index = endedLines
         let translator = translator
-        guard translator != nil || reading(of: text) != nil else { return }
+        let events = CaptionEvents.current
+        guard translator != nil || reading(of: text) != nil else {
+            events?.notesDone(line: index)
+            return
+        }
         let previous = note
         note = Task {
             await previous?.value
+            defer { events?.notesDone(line: index) }
             var headed = false
+            var rubyPieces: [[String]]?
             @MainActor func printNote(_ note: String, color: Int? = nil) {
+                if let events {
+                    switch color {
+                    case 32: events.note(line: index, kind: "correction", text: String(note.dropFirst(2)))
+                    case 33: events.note(line: index, kind: "reading", text: note, ruby: rubyPieces)
+                    default: events.note(line: index, kind: "translation", text: note)
+                    }
+                    return
+                }
                 if !headed, endedLines > index {
                     let head = text.count > 16 ? "\(text.prefix(16))…" : text
                     line.printNote("↑ \(head)", color: 2)
@@ -531,6 +546,7 @@ final class CaptionOutput {
             // The reading waits for the LLM when the LLM reads the line, or may correct it first
             let waitsForLLM = (translator?.corrects ?? false) || (translator?.reads ?? false)
             if !waitsForLLM, let reading = reading(of: text) {
+                rubyPieces = AlignedReading(text: text, reading: reading)?.ruby
                 printNote(reading, color: 33)
             }
             guard let translator else { return }
@@ -539,6 +555,8 @@ final class CaptionOutput {
                 printNote("✎ \(result.text)", color: 32)
             }
             if waitsForLLM, let reading = reading(of: result.text, llm: result.reading) {
+                rubyPieces = result.reading.flatMap { $0.text == result.text ? $0.ruby : nil }
+                    ?? AlignedReading(text: result.text, reading: reading)?.ruby
                 printNote(reading, color: 33)
             }
             if let translation = result.translation, !translation.isEmpty {
