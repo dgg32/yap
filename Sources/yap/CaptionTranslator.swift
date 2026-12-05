@@ -29,11 +29,13 @@ final class CaptionTranslator {
 
     private let llm: LLMTranslator?
     private nonisolated(unsafe) let session: TranslationSession?
+    private let notify: @Sendable (String) -> Void
     private var reportedFailure = false
 
-    private init(llm: LLMTranslator?, session: TranslationSession?) {
+    private init(llm: LLMTranslator?, session: TranslationSession?, notify: @escaping @Sendable (String) -> Void) {
         self.llm = llm
         self.session = session
+        self.notify = notify
     }
 
     /// Whether lines are corrected, which changes their text after Whisper wrote them.
@@ -44,23 +46,26 @@ final class CaptionTranslator {
 
     /// Translates into `target` (if any) with `backend`. With `corrects`, the LLM is used for both.
     /// With `readings`, whenever the LLM is used it also reads each line in hiragana, in the same request.
-    /// `vocabulary` goes to the LLM: its terms, and its readings as pins.
+    /// `vocabulary` goes to the LLM: its terms, and its readings as pins. The LLM settings are read from
+    /// `environment`, and a failing translation is reported to `notify`.
     static func make(
         from source: Locale, to target: String?, backend: TranslatorBackend = .apple, corrects: Bool = false,
-        readings: Bool = false, vocabulary: Vocabulary = Vocabulary()
+        readings: Bool = false, vocabulary: Vocabulary = Vocabulary(),
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        notify: @escaping @Sendable (String) -> Void = CaptureControl.standardError
     ) async throws -> CaptionTranslator {
         if backend == .apple, !corrects, let target {
-            let translator = try await CaptionTranslator(llm: nil, session: appleSession(from: source, to: target))
+            let translator = try await CaptionTranslator(llm: nil, session: appleSession(from: source, to: target), notify: notify)
             // The translation model loads on the first request; do that now rather than on the first caption
             _ = try? await translator.session?.translate("こんにちは")
             return translator
         }
         let llm = LLMTranslator(
-            config: try LLMTranslator.Config.load(), source: source, target: target, corrects: corrects,
+            config: try LLMTranslator.Config.load(environment: environment), source: source, target: target, corrects: corrects,
             readings: readings, vocabulary: vocabulary
         )
         let fallback: TranslationSession? = if let target { try? await appleSession(from: source, to: target) } else { nil }
-        return CaptionTranslator(llm: llm, session: fallback)
+        return CaptionTranslator(llm: llm, session: fallback, notify: notify)
     }
 
     /// Sends a test request to the LLM, if there is one, so a wrong key or model is reported at the
@@ -122,6 +127,8 @@ final class CaptionTranslator {
                 }
                 return await Result(text: corrected, translation: appleTranslation(of: corrected), reading: reply.reading)
             } catch {
+                // Stopping: the request was cancelled, not failed, and no one is waiting for a fallback
+                guard !Task.isCancelled else { return Result(text: text) }
                 report(error, fallingBack: session != nil)
             }
         }
@@ -143,7 +150,7 @@ final class CaptionTranslator {
         guard !reportedFailure else { return }
         reportedFailure = true
         let fallback = fallingBack ? " Using Apple's translation for lines the LLM fails on." : corrects ? " Lines the LLM fails on are left as heard." : ""
-        FileHandle.standardError.write(Data("Translation failed: \(error.localizedDescription)\(fallback)\n".utf8))
+        notify("Translation failed: \(error.localizedDescription)\(fallback)")
     }
 }
 

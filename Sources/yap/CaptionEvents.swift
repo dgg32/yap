@@ -82,7 +82,7 @@ final class EventStreamSink: CaptionSink {
         var ruby: [[String]]?
     }
 
-    private let encoder: JSONEncoder = {
+    private static let encoder: JSONEncoder = {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         return encoder
@@ -91,6 +91,12 @@ final class EventStreamSink: CaptionSink {
     var wantsLiveText: Bool { true }
 
     func handle(_ event: CaptionEvent) {
+        guard let json = Self.json(for: event) else { return }
+        FileHandle.standardOutput.write(Data((json + "\n").utf8))
+    }
+
+    /// The event as one line of JSON, or nil for the events the stream leaves out.
+    static func json(for event: CaptionEvent) -> String? {
         let wire: Wire
         switch event {
         case .listening:
@@ -104,11 +110,27 @@ final class EventStreamSink: CaptionSink {
         case let .notesDone(line):
             wire = Wire(type: "notesDone", line: line)
         case .cue, .translatorActive, .finished:
-            return
+            return nil
         }
-        guard var data = try? encoder.encode(wire) else { return }
-        data.append(0x0A)
-        FileHandle.standardOutput.write(data)
+        guard let data = try? encoder.encode(wire) else { return nil }
+        return String(decoding: data, as: UTF8.self)
+    }
+}
+
+// MARK: - CallbackSink
+
+/// Hands each event to a closure: how `yap web` receives the captions of the capture it runs.
+final class CallbackSink: CaptionSink {
+    private let receive: (CaptionEvent) -> Void
+
+    init(_ receive: @escaping (CaptionEvent) -> Void) {
+        self.receive = receive
+    }
+
+    var wantsLiveText: Bool { true }
+
+    func handle(_ event: CaptionEvent) {
+        receive(event)
     }
 }
 

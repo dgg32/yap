@@ -138,8 +138,9 @@ final class CaptionAssembler {
         }
         let previous = note
         note = Task {
-            await previous?.value
             defer { sink.handle(.notesDone(line: index)) }
+            await Self.waitCancellingWith(previous)
+            guard !Task.isCancelled else { return }
             // The reading waits for the LLM when the LLM reads the line, or may correct it first
             let waitsForLLM = (translator?.corrects ?? false) || (translator?.reads ?? false)
             if !waitsForLLM, let reading = reading(of: text) {
@@ -159,6 +160,17 @@ final class CaptionAssembler {
             if let translation = result.translation, !translation.isEmpty {
                 sink.handle(.note(line: index, kind: .translation, text: translation))
             }
+        }
+    }
+
+    /// Waits for `task`, and cancels it if the waiting task is cancelled. Notes and cues are chained,
+    /// each task waiting for the one before, so cancelling the newest cancels them all: `yap web` does
+    /// that to stop a capture whose LLM requests are slow to finish.
+    private static func waitCancellingWith(_ task: Task<Void, Never>?) async {
+        await withTaskCancellationHandler {
+            await task?.value
+        } onCancel: {
+            task?.cancel()
         }
     }
 
@@ -187,13 +199,13 @@ final class CaptionAssembler {
         switch layout {
         case .lines:
             if let event = line.clearTentative() { sink.handle(event) }
-            await note?.value
+            await Self.waitCancellingWith(note)
             if let ended = line.endLine() {
                 emitLine(ended, appleHeard: takeAppleSinceLineEnd(keeping: ""))
-                await note?.value
+                await Self.waitCancellingWith(note)
             }
         case .cues:
-            await writing?.value
+            await Self.waitCancellingWith(writing)
         }
         sink.handle(.finished)
     }
@@ -219,7 +231,8 @@ final class CaptionAssembler {
             appleSinceLineEnd = ""
             let previous = writing
             writing = Task {
-                await previous?.value
+                await Self.waitCancellingWith(previous)
+                guard !Task.isCancelled else { return }
                 await emitCues(text, start: start, end: end, maxLength: maxLength, appleHeard: appleHeard)
             }
         }

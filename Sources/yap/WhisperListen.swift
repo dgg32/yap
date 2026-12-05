@@ -9,9 +9,9 @@ import Speech
 
 extension Listen {
     /// Reports that the translator couldn't be set up, naming what goes missing.
-    func reportTranslatorFailure(_ error: Error) {
+    func reportTranslatorFailure(_ error: Error, to notify: (String) -> Void) {
         let without = [translate != nil ? "translation" : nil, correct ? "correction" : nil].compactMap(\.self).joined(separator: " or ")
-        FileHandle.standardError.write(Data("\(error.localizedDescription) Continuing without \(without).\n".utf8))
+        notify("\(error.localizedDescription) Continuing without \(without).")
     }
 
     /// Live system-audio transcription with WhisperKit.
@@ -21,7 +21,7 @@ extension Listen {
     /// words as they're heard, and in every output format it supplies the text for lines Whisper loses.
     /// Without Apple's transcriber, live text output falls back to re-transcribing the pending audio
     /// to show Whisper's own tentative text.
-    @MainActor func runWhisper(vocabulary terms: Vocabulary) async throws {
+    @MainActor func runWhisper(vocabulary terms: Vocabulary, sink: CaptionSink, control: CaptureControl) async throws {
         let vocabulary = terms.terms
         guard let targetFormat = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
@@ -45,10 +45,9 @@ extension Listen {
             audio.finish()
         }
         try await source.start(onEnd: shutdown)
-        onInterrupt(shutdown)
+        control.started(shutdown)
         let timing = DebugTiming.isEnabled ? DebugTiming(sampleRate: sampleRate, speed: input == nil ? 1 : inputSpeed) : nil
 
-        let sink = makeCaptionSink(format: outputFormat, eventStream: eventStream, locale: locale)
         let output = CaptionAssembler(layout: outputFormat == .txt ? .lines : .cues(maxLength: maxLength), sink: sink)
         let live = outputFormat == .txt && sink.wantsLiveText
         // Set up the translator while the Whisper model loads, rather than before it: done first, it
@@ -59,10 +58,11 @@ extension Listen {
             translatorSetup = Task {
                 do {
                     return try await CaptionTranslator.make(
-                        from: locale, to: translate, backend: translator, corrects: correct, readings: reading, vocabulary: terms
+                        from: locale, to: translate, backend: translator, corrects: correct, readings: reading, vocabulary: terms,
+                        environment: control.environment, notify: control.notify
                     )
                 } catch {
-                    reportTranslatorFailure(error)
+                    reportTranslatorFailure(error, to: control.notify)
                     return nil
                 }
             }
@@ -70,6 +70,11 @@ extension Listen {
 
         // Apple's transcriber is small and quick to start, so it comes before the Whisper model
         var preview: ApplePreview?
+        // Stop capturing however this ends, a thrown error included (nothing on a normal end, which has stopped already)
+        defer {
+            preview?.stop()
+            Task { await shutdown() }
+        }
         if self.preview {
             do {
                 let started = try await ApplePreview.start(
@@ -85,7 +90,7 @@ extension Listen {
                 }
                 preview = started
             } catch {
-                FileHandle.standardError.write(Data("Apple transcriber unavailable (\(error.localizedDescription)); using Whisper output only.\n".utf8))
+                control.notify("Apple transcriber unavailable (\(error.localizedDescription)); using Whisper output only.")
             }
         }
         output.preview = preview
@@ -97,21 +102,21 @@ extension Listen {
             do {
                 activity = try await SileroModelStore.load()
             } catch {
-                FileHandle.standardError.write(Data("Silero voice detection unavailable (\(error.localizedDescription)); using loudness instead.\n".utf8))
+                control.notify("Silero voice detection unavailable (\(error.localizedDescription)); using loudness instead.")
                 activity = EnergyActivity()
             }
         } else {
             activity = EnergyActivity()
         }
 
-        nonisolated(unsafe) let whisper = try await WhisperModelStore.load(model: whisperModel, repo: whisperRepo)
+        nonisolated(unsafe) let whisper = try await WhisperModelStore.loaded(model: whisperModel, repo: whisperRepo)
         if let translatorSetup, let made = await translatorSetup.value {
             output.translator = made
             Task {
                 do {
                     try await made.verify()
                 } catch {
-                    reportTranslatorFailure(error)
+                    reportTranslatorFailure(error, to: control.notify)
                     if output.translator === made { output.translator = nil }
                 }
             }
@@ -157,9 +162,9 @@ extension Listen {
             }
         }
         if keptTerms < vocabulary.count {
-            FileHandle.standardError.write(Data(
-                "--vocabulary: using the first \(keptTerms) of \(vocabulary.count) terms; the rest don't fit in Whisper's 160-token prompt.\n".utf8
-            ))
+            control.notify(
+                "--vocabulary: using the first \(keptTerms) of \(vocabulary.count) terms; the rest don't fit in Whisper's 160-token prompt."
+            )
         }
         var previousLine = ""
 
@@ -880,6 +885,21 @@ enum WhisperModelStore {
 
     static func localFolder(variant: String, repo: String) -> URL {
         downloadBase.appending(path: "models/\(repo)/\(variant)", directoryHint: .isDirectory)
+    }
+
+    /// The model the last capture used. `yap web` restarts captioning whenever its settings change,
+    /// and most changes don't need a different model, so the next capture can use it again.
+    @MainActor private static var current: (key: String, whisper: WhisperKit)?
+
+    /// `load(model:repo:)`, or the model already loaded if it's the same one.
+    @MainActor static func loaded(model: String, repo: String?) async throws -> WhisperKit {
+        let key = "\(repo ?? "")|\(model)"
+        if let current, current.key == key { return current.whisper }
+        // Let the old model go before loading another, rather than holding both in memory
+        current = nil
+        nonisolated(unsafe) let whisper = try await load(model: model, repo: repo)
+        current = (key, whisper)
+        return whisper
     }
 
     /// Downloads the model on first use (with a progress bar) and loads it. `model` is a variant

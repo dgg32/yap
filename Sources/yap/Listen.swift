@@ -143,6 +143,12 @@ struct Listen: AsyncParsableCommand {
     }
 
     @MainActor mutating func run() async throws {
+        let sink = makeCaptionSink(format: outputFormat, eventStream: eventStream, locale: locale)
+        try await capture(into: sink, control: .commandLine)
+    }
+
+    /// Captures and transcribes until the audio ends or `control` stops it, sending the captions to `sink`.
+    @MainActor func capture(into sink: CaptionSink, control: CaptureControl) async throws {
         var terms = Vocabulary()
         if let vocabulary {
             let contents: String
@@ -156,7 +162,7 @@ struct Listen: AsyncParsableCommand {
         let contextualStrings = terms.terms
 
         if engine == .whisper {
-            try await runWhisper(vocabulary: terms)
+            try await runWhisper(vocabulary: terms, sink: sink, control: control)
             return
         }
 
@@ -202,12 +208,13 @@ struct Listen: AsyncParsableCommand {
             try? await analyzer.finalizeAndFinishThroughEndOfInput()
         }
         try await source.start(onEnd: shutdown)
+        // Stop capturing however this ends, a thrown error included (nothing on a normal end, which has stopped already)
+        defer { Task { await shutdown() } }
 
         // Start the analyzer with streaming input
         try await analyzer.start(inputSequence: inputSequence)
 
-        onInterrupt(shutdown)
-        let sink = makeCaptionSink(format: outputFormat, eventStream: eventStream, locale: locale)
+        control.started(shutdown)
         sink.handle(.listening)
 
         // Stream results as they arrive
@@ -240,6 +247,26 @@ struct Listen: AsyncParsableCommand {
         }
         sink.handle(.finished)
     }
+}
+
+// MARK: - CaptureControl
+
+/// How a capture is driven from outside: what stops it, where its notices go, and the environment its
+/// LLM settings come from. The command line stops on Ctrl+C and writes notices to stderr; `yap web`
+/// stops when the page asks and shows the notices on the page.
+struct CaptureControl {
+    /// Called once audio capture has started, with the function that stops it. The captions for the
+    /// audio already captured are still finished after that.
+    var started: @MainActor (@escaping @Sendable () async -> Void) -> Void
+    /// Something worth knowing that isn't a caption, such as a feature falling back or going missing.
+    var notify: @Sendable (String) -> Void
+    var environment: [String: String] = ProcessInfo.processInfo.environment
+
+    static let standardError: @Sendable (String) -> Void = { message in
+        FileHandle.standardError.write(Data("\(message)\n".utf8))
+    }
+
+    @MainActor static let commandLine = CaptureControl(started: onInterrupt, notify: standardError)
 }
 
 // MARK: - Shared live capture helpers

@@ -4,8 +4,8 @@ import Network
 
 // MARK: - Web
 
-/// `yap web`: live captions in the browser. It serves a page on localhost and runs `yap listen
-/// --event-stream` with the settings chosen on the page, restarting it when they change.
+/// `yap web`: live captions in the browser. It serves a page on localhost and runs the same capture as
+/// `yap listen` with the settings chosen on the page, restarting it when they change.
 struct Web: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         abstract: "Show live captions in your browser, with settings you change on the page.",
@@ -41,7 +41,7 @@ struct Web: AsyncParsableCommand {
             try? opener.run()
         }
 
-        // Ctrl+C: stop the captioning process before exiting, so it doesn't outlive the server
+        // Ctrl+C: stop captioning before exiting, so the last line is finished
         signal(SIGINT, SIG_IGN)
         let interrupt = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
         interrupt.setEventHandler {
@@ -125,7 +125,7 @@ struct WebSettings: Codable, Equatable {
 
     /// Arguments for `yap listen`, leaving out what the chosen engine and language don't support.
     func listenArguments() throws -> [String] {
-        var args = ["listen", "--event-stream", "-l", locale, "--engine", engine]
+        var args = ["-l", locale, "--engine", engine]
         if engine == "whisper" {
             args += ["--whisper-model", whisperModel, "--vad", vad]
             if !preview { args.append("--no-preview") }
@@ -146,7 +146,7 @@ struct WebSettings: Codable, Equatable {
         return args
     }
 
-    /// Environment overrides for the LLM settings, which `yap listen` reads from the environment.
+    /// Environment overrides for the LLM settings, which captioning reads from the environment.
     var environment: [String: String] {
         var env: [String: String] = [:]
         let model = llmModel.trimmingCharacters(in: .whitespaces)
@@ -158,12 +158,25 @@ struct WebSettings: Codable, Equatable {
 
 // MARK: - CaptionSession
 
-/// Runs `yap listen --event-stream` and relays its events to the connected pages. Each run is a
-/// session; a page that connects is sent the current session's events so far.
+/// Runs captioning with the page's settings and relays its events to the connected pages. Each run is
+/// a session; a page that connects is sent the current session's events so far.
 @MainActor
 final class CaptionSession {
+    /// One run of captioning.
+    private final class Run {
+        let id: String
+        var task: Task<Void, Never>?
+        /// Stops capturing audio; set once capture has started.
+        var stop: (@Sendable () async -> Void)?
+        var done = false
+
+        init(id: String) {
+            self.id = id
+        }
+    }
+
     private(set) var settings: WebSettings
-    private var process: Process?
+    private var run: Run?
     private var sessionID = ""
     /// The current session's events, as JSON, except the transient `live` ones.
     private var history: [String] = []
@@ -171,9 +184,6 @@ final class CaptionSession {
     private var logs: [String] = []
     private var state: [String: Any] = ["type": "state", "state": "stopped"]
     private var clients: [ObjectIdentifier: NWConnection] = [:]
-    private var stdoutBuffer = Data()
-    private var stderrBuffer = Data()
-    private var lastErrorLine = ""
     /// Start, stop and restart requests, one after another.
     private var queue: Task<Void, Never>?
 
@@ -181,7 +191,7 @@ final class CaptionSession {
         self.settings = settings
     }
 
-    var isRunning: Bool { process != nil }
+    var isRunning: Bool { run != nil }
 
     func start() { enqueue { $0.launch() } }
 
@@ -263,129 +273,107 @@ final class CaptionSession {
         broadcast(event)
     }
 
-    // MARK: Process
+    // MARK: Captioning
 
     private func launch() {
-        guard process == nil else { return }
+        guard run == nil else { return }
         sessionID = UUID().uuidString
         history = []
         live = nil
-        stdoutBuffer = Data()
-        stderrBuffer = Data()
-        lastErrorLine = ""
         broadcast(sessionEvent())
 
-        let process = Process()
-        process.executableURL = Bundle.main.executableURL
-            ?? URL(fileURLWithPath: CommandLine.arguments[0])
+        let arguments: [String]
         do {
-            process.arguments = try settings.listenArguments()
+            arguments = try settings.listenArguments()
         } catch {
             setState("stopped", "Couldn't save the vocabulary: \(error.localizedDescription)")
             return
         }
-        process.environment = ProcessInfo.processInfo.environment.merging(settings.environment) { _, new in new }
-        process.standardInput = FileHandle.nullDevice
-        let out = Pipe()
-        let err = Pipe()
-        process.standardOutput = out
-        process.standardError = err
-        let id = sessionID
-        for (pipe, isStdout) in [(out, true), (err, false)] {
-            pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-                let data = handle.availableData
-                if data.isEmpty { handle.readabilityHandler = nil }
-                DispatchQueue.main.async {
-                    MainActor.assumeIsolated { self?.receive(data, session: id, isStdout: isStdout) }
-                }
-            }
-        }
-        process.terminationHandler = { [weak self] process in
-            let status = process.terminationStatus
-            // Let the last output arrive first, so an error message is there to report
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                MainActor.assumeIsolated { self?.exited(session: id, status: status) }
-            }
-        }
+        // The same checks as on the command line, such as --correct needing Japanese
+        let listen: Listen
         do {
-            try process.run()
+            listen = try Listen.parse(arguments)
         } catch {
-            setState("stopped", "Couldn't start yap listen: \(error.localizedDescription)")
+            setState("stopped", Listen.message(for: error))
             return
         }
-        self.process = process
+
+        let id = sessionID
+        let run = Run(id: id)
+        let sink = CallbackSink { [weak self] event in self?.receive(event, session: id) }
+        let control = CaptureControl(
+            started: { [weak run] stop in run?.stop = stop },
+            notify: { [weak self] message in
+                Task { @MainActor in self?.log(message) }
+            },
+            environment: ProcessInfo.processInfo.environment.merging(settings.environment) { _, new in new }
+        )
+        run.task = Task { [weak self] in
+            var failure: Error?
+            do {
+                try await listen.capture(into: sink, control: control)
+            } catch {
+                failure = error
+            }
+            run.done = true
+            self?.ended(run, error: failure)
+        }
+        self.run = run
         let input = settings.input.trimmingCharacters(in: .whitespaces)
         setState("starting", settings.engine == "whisper" ? "Loading Whisper…" : "Starting…")
         if !input.isEmpty { log("Playing \(input) instead of system audio.") }
     }
 
     private func terminate() async {
-        guard let process else { return }
-        process.interrupt()
-        // yap listen finishes its last line on Ctrl+C; give it a moment, then insist
-        for (wait, signal) in [(4.0, SIGTERM), (2.0, SIGKILL)] {
-            let deadline = Date().addingTimeInterval(wait)
-            while process.isRunning, Date() < deadline {
+        guard let run else { return }
+        self.run = nil
+        await run.stop?()
+        // Captioning finishes its last line after that; give it a moment, then cancel what's left
+        // (an LLM request, say). Wait for it either way, so two captures never run at once.
+        for (wait, cancels) in [(4.0, true), (2.0, false)] {
+            let deadline = ContinuousClock.now + .seconds(wait)
+            while !run.done, ContinuousClock.now < deadline {
                 try? await Task.sleep(for: .milliseconds(100))
             }
-            guard process.isRunning else { break }
-            kill(process.processIdentifier, signal)
+            guard !run.done else { break }
+            if cancels {
+                run.task?.cancel()
+            } else {
+                log("Waiting for captioning to stop…")
+                await run.task?.value
+            }
         }
-        self.process = nil
         setState("stopped", "Stopped.")
     }
 
-    private func exited(session id: String, status: Int32) {
-        guard id == sessionID, process != nil else { return }
-        process = nil
-        if status == 0 {
+    /// Captioning ended on its own: the file was played to the end, or it failed.
+    private func ended(_ run: Run, error: Error?) {
+        // When the page stopped it, `terminate()` reports that
+        guard self.run === run else { return }
+        self.run = nil
+        if let error {
+            setState("stopped", error.localizedDescription)
+        } else {
             setState("stopped", settings.input.isEmpty ? "Stopped." : "Finished playing the file.")
-        } else {
-            setState("stopped", lastErrorLine.isEmpty ? "yap listen stopped with status \(status)." : lastErrorLine)
         }
     }
 
-    private func receive(_ data: Data, session id: String, isStdout: Bool) {
+    private func receive(_ event: CaptionEvent, session id: String) {
+        // Events of a session that's been replaced (it was stopping as the next one started)
         guard id == sessionID else { return }
-        if isStdout {
-            stdoutBuffer.append(data)
-            while let newline = stdoutBuffer.firstIndex(of: 0x0A) {
-                let line = String(decoding: stdoutBuffer[..<newline], as: UTF8.self)
-                stdoutBuffer.removeSubrange(...newline)
-                handleEvent(line)
-            }
-        } else {
-            stderrBuffer.append(data)
-            // Progress bars redraw with \r, so either ends a line
-            while let end = stderrBuffer.firstIndex(where: { $0 == 0x0A || $0 == 0x0D }) {
-                let line = String(decoding: stderrBuffer[..<end], as: UTF8.self)
-                stderrBuffer.removeSubrange(...end)
-                let text = line.replacingOccurrences(of: "\u{1B}\\[[0-9;?]*[A-Za-z]", with: "", options: .regularExpression)
-                    .trimmingCharacters(in: .whitespaces)
-                guard !text.isEmpty else { continue }
-                lastErrorLine = text
-                log(text)
-            }
-        }
-    }
-
-    private func handleEvent(_ line: String) {
-        guard line.hasPrefix("{"),
-              let object = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
-              let type = object["type"] as? String else { return }
-        switch type {
-        case "live":
-            live = line
-            broadcast(line)
-        case "status":
-            if object["state"] as? String == "listening" {
-                setState("listening", settings.input.isEmpty ? "Listening to system audio." : "Playing the file.")
-            }
+        switch event {
+        case .listening:
+            setState("listening", settings.input.isEmpty ? "Listening to system audio." : "Playing the file.")
+        case .live:
+            guard let json = EventStreamSink.json(for: event) else { return }
+            live = json
+            broadcast(json)
         default:
-            if type == "line" { live = nil }
-            history.append(line)
+            guard let json = EventStreamSink.json(for: event) else { return }
+            if case .line = event { live = nil }
+            history.append(json)
             if history.count > 20000 { history.removeFirst(history.count - 20000) }
-            broadcast(line)
+            broadcast(json)
         }
     }
 

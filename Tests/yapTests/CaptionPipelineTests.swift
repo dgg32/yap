@@ -102,3 +102,30 @@ final class RecordingSink: CaptionSink {
         #expect(!sink.events.contains { $0.hasPrefix("live") || $0.hasPrefix("line") })
     }
 }
+
+@Suite struct WebSettingsTests {
+    /// `yap web` runs captioning with `Listen.parse` on these arguments, so they must stay valid options.
+    @Test func defaultSettingsParseAsListenOptions() throws {
+        let listen = try Listen.parse(WebSettings().listenArguments())
+        #expect(listen.engine == .whisper)
+        #expect(listen.translate == "zh-Hans")
+        #expect(listen.translator == .llm)
+        #expect(listen.correct && listen.reading && listen.preview)
+        #expect(!listen.eventStream)
+    }
+
+    @Test func appleEngineLeavesOutWhisperOnlyOptions() throws {
+        var settings = WebSettings()
+        settings.engine = "apple"
+        let listen = try Listen.parse(settings.listenArguments())
+        #expect(listen.engine == .apple)
+        #expect(listen.translate == nil && !listen.correct && !listen.reading)
+    }
+
+    @Test func correctionIsOnlyAskedForJapanese() throws {
+        var settings = WebSettings()
+        settings.locale = "en-US"
+        let listen = try Listen.parse(settings.listenArguments())
+        #expect(!listen.correct && !listen.reading)
+    }
+}

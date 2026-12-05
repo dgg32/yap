@@ -17,10 +17,11 @@ final class LLMTranslator {
         /// Sent as `reasoning_effort`, unless "default".
         var reasoningEffort: String
 
-        /// The settings from the environment, then from `.env` in the current directory, then from
-        /// `~/.config/yap/.env`. Shell variables win, as with the other tools that use the same file.
-        static func load() throws -> Config {
-            let env = DotEnv.load()
+        /// The settings from `environment` (the process's, by default), then from `.env` in the current
+        /// directory, then from `~/.config/yap/.env`. The environment wins, as with the other tools that
+        /// use the same file.
+        static func load(environment: [String: String] = ProcessInfo.processInfo.environment) throws -> Config {
+            let env = DotEnv.load(environment: environment)
             guard let apiKey = env["OPENCODE_API_KEY"], !apiKey.isEmpty else {
                 throw CaptionTranslatorError.missingAPIKey
             }
