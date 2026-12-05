@@ -301,10 +301,13 @@ final class CaptionSession {
         let id = sessionID
         let run = Run(id: id)
         let sink = CallbackSink { [weak self] event in self?.receive(event, session: id) }
+        // Captured as a main-actor closure, not `self`: Swift 6.3 reports sending `self` into the
+        // task below as a data race
+        let log: @MainActor (String) -> Void = { [weak self] message in self?.log(message) }
         let control = CaptureControl(
             started: { [weak run] stop in run?.stop = stop },
-            notify: { [weak self] message in
-                Task { @MainActor in self?.log(message) }
+            notify: { message in
+                Task { @MainActor in log(message) }
             },
             environment: ProcessInfo.processInfo.environment.merging(settings.environment) { _, new in new }
         )
