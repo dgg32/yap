@@ -12,7 +12,7 @@ round 6 fixed what it found, except C6, C8 and C9. Round 9 (2026-11-21) reviewed
 translator and the `--correct` feature; round 10 (the same day) fixed E1, E3, E4, E5 and E8 and
 measured E2. Round 11 (2026-11-28) brought over what the jp-reader project learned about
 Japanese readings (G1–G5). Round 12 (2026-12-05) restructured the output into caption events,
-ran `yap web`'s captioning in-process, fixed A5/R10, A6, J4, A3, S4, S7, C8, E7, C6, S1, C9, R13, R7 and E6, and put the tests in CI. This
+ran `yap web`'s captioning in-process, fixed A5/R10, A6, J4, A3, S4, S7, C8, E7, C6, S1, C9, R13, R7, E6 and L9, and put the tests in CI. This
 file lists what is **still open**, then a one-line record of what was fixed, then what was checked
 and is *not* a bug. The full write-ups of fixed findings, with their measurements, are in git
 history (`git log -p BUG.md`).
@@ -28,7 +28,6 @@ Nothing High is open.
 
 | ID | Severity | Area | One line |
 |---|---|---|---|
-| [L9](#l9) | Medium | Quality | Reported: long lines occasionally go missing. Not reproduced yet |
 | [L2](#l2) | Low | Latency | Speech with no pause gets no final text for 10 s |
 | [R11](#r11) | Low | Memory | `--input` decodes the whole file into memory (≈96 MB for 25 minutes) |
 | [R12](#r12) | Low | Quality · VAD | With `--vad energy`, dialogue quieter than 2× the music bed isn't detected (old N1/N2) |
@@ -63,31 +62,6 @@ The same threshold also finds false pauses in the dips of continuous speech with
 fix is two thresholds: a more sensitive one (≈ `floor * 1.2`) for speech, and the current one
 for pauses.
 
-<a id="l9"></a>
-### L9 — Medium: long lines occasionally go missing (reported, not reproduced)
-
-Seen in live use (anime with background music, `--vocabulary`, `--translate`). Checked on
-2026-10-27 without reproducing it:
-
-* **Four drama clips** (text output, `--translate en`): the longest stretch of the broadcast
-  subtitles missing from the captions is 6–7 characters (short replies). Every line the filters
-  dropped was decoded noise (「またね」「バイオー」).
-* **Eight real 12–21 s lines**, clean and over a music bed with loud stings: 87–99 % of every
-  line's characters reached the captions, and nothing was filtered.
-* **Ruled out:** the compression-ratio filter. WhisperKit compresses token IDs rather than text,
-  but real dialogue stays under 2.4 at any length (maximum 2.21 over 1 000 deduplicated lines).
-
-**Fixed along the way:** WhisperKit gives every segment the *window's* confidence and compression
-ratio, so one unclear stretch could get every line of a long utterance dropped. Segments are now
-judged on their own tokens (drops on the four clips 32 → 14, the same CER). WhisperKit's
-confidence is also numerically unreliable on noise: window averages of −10.86 = ln(1/51 866),
-a uniform guess over the whole vocabulary, which an argmax token can't score.
-
-**Still possible in live use:** Silero hearing no speech under loud music (that audio is discarded
-untranscribed, and only Apple's text can cover it), or Apple's fallback arriving in fragments
-(「すみ」, 「ませ」). `YAP_DEBUG_FILTERS=1` tells these apart. Next step: a log or a recording of a
-scene where it happens.
-
 <a id="b4"></a>
 ### B4 — Low: the translation source is `--locale`
 
@@ -101,6 +75,7 @@ from a language other than the one being recognised. Fine until someone asks for
 
 | ID | Round | Was | Fix |
 |---|---|---|---|
+| L9 | 12 | Reported: long lines occasionally went missing in live use (anime with music) | Three 6-minute episodes with `--vocabulary`, every log on, and Apple's final results lined up against the captions (`YAP_DEBUG_SEGMENTS`, `YAP_DEBUG_SETTLE`). No Whisper line was lost to a filter. What happened instead: (1) where the voice detector heard no speech under music, or Whisper heard little, Apple's fallback came out in pieces, one per pass (「は本」「当にサンクチュアリ」「なのか」; 「まさかそんなバ」「鹿な」), easy to miss as a line. A fallback now waits, up to 8 s, while Apple is still mid-sentence or the cut falls away from punctuation, then comes out whole; and after a wait, Apple's words before where Whisper's line starts go in front of it (「アーデス様は心優しきお方」). Fallbacks on the three episodes: 48, many fragments → 34, mostly whole sentences; Apple's text missing from the captions: none over 8 letters but one where Whisper skipped the middle of a line, which isn't recovered. (2) `YAP_DEBUG_SEGMENTS` crashed yap when Whisper scored a segment -inf (`JSONSerialization` raises an Objective-C exception): such numbers are now written as null. |
 | E6 | 12 | `Tests/readings.txt`'s runs were made with the `--topic` prototype, which no longer exists, so the fixture couldn't be re-measured | `scripts/read_aloud.py` reads each passage with `say -v Kyoko`, plays it to yap with `--input`, and heads the run with its command. New baseline with default settings: 9.0% CER, 6.1% reading CER over the three passages (the `--topic` runs, with another voice: 8.5% and 5.1%, not comparable). |
 | C9 | 12 | Pieces of a line were joined with a space only between two ASCII characters, so "…" + "Hello" gave "…Hello" | `LineBuilder.needsSpace`: a space between any two non-Japanese pieces after a letter, digit or punctuation, except after an opening bracket or quote; never next to Japanese. |
 | R13 | 12 | Whisper ends a very short utterance early: a 0.43 s 「はい」 became a 0.2 s cue | A cue shorter than 1 s is lengthened to 1 s, never into the next cue. Subtitle output holds each cue until the next one arrives, so live SRT/VTT is written one cue late. |

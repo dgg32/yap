@@ -568,15 +568,16 @@ final class ApplePreview: @unchecked Sendable {
     }
 
     /// See `PreviewText.settle`.
-    func settle(_ whisperText: String, from start: Double, to end: Double) -> (heard: String, fallback: String?) {
+    func settle(_ whisperText: String, from start: Double, to end: Double,
+                mayWait: Bool = false) -> (heard: String, fallback: String?, waits: Bool) {
         lock.withLock {
             let consumedBefore = text.volatileConsumed
-            let result = text.settle(whisperText, from: start, to: end)
+            let result = text.settle(whisperText, from: start, to: end, mayWait: mayWait)
             if DebugSettle.isEnabled {
                 DebugSettle.settle([
                     "whisper": whisperText, "start": start, "end": end, "volatile": String(text.volatile.characters),
                     "consumedBefore": consumedBefore, "consumedAfter": text.volatileConsumed,
-                    "heard": result.heard, "fallback": result.fallback ?? NSNull(),
+                    "heard": result.heard, "fallback": result.fallback ?? NSNull(), "mayWait": mayWait, "waits": result.waits,
                 ])
             }
             return result

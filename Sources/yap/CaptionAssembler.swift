@@ -25,6 +25,8 @@ final class CaptionAssembler {
     /// Readings pinned by the vocabulary file (一輝=かずき), used where the dictionary reads a line.
     var pins: [String: String] = [:]
     var whisperTentative = ""
+    /// A commit whose fallback waits for Apple to hear the rest of the sentence (see `commit`).
+    private var waitingCommit: (end: Double, endsLine: Bool)?
 
     let sink: CaptionSink
     private let layout: Layout
@@ -79,12 +81,19 @@ final class CaptionAssembler {
     /// With a translator, each line is translated once it's complete: with the lines layout when the
     /// line ends, so whole sentences are translated rather than halves. Translations are emitted when
     /// they arrive, so they don't delay the captions.
-    func commit(upTo time: Double, endsLine: Bool) async {
+    /// `mayWait`: Apple's text for this audio may stand in for Whisper's later, once Apple has heard the
+    /// rest of the sentence. The Whisper lines stay pending until then.
+    func commit(upTo time: Double, endsLine: Bool, mayWait: Bool = true) async {
         let commitEnd = max(committedTime, time)
         var lines = pending
         // What Apple's transcriber heard for this audio: a hint for --correct when the two disagree
         var appleHeard = ""
-        if let settled = preview?.settle(pending.map(\.text).joined(), from: committedTime, to: commitEnd) {
+        if let settled = preview?.settle(pending.map(\.text).joined(), from: committedTime, to: commitEnd, mayWait: mayWait) {
+            if settled.waits {
+                waitingCommit = (commitEnd, endsLine)
+                render()
+                return
+            }
             appleHeard = settled.heard
             if let fallback = settled.fallback {
                 DebugFilters.replaced(pending.map(\.text).joined(), with: fallback)
@@ -96,6 +105,7 @@ final class CaptionAssembler {
         appleSinceLineEnd += appleHeard
         pending = []
         committedTime = commitEnd
+        waitingCommit = nil
         // One deadline for the whole commit, which can end several lines
         let noteDeadline = ContinuousClock.now + noteWait
         for (index, line) in lines.enumerated() {
@@ -210,6 +220,9 @@ final class CaptionAssembler {
     }
 
     func finish() async {
+        if let waiting = waitingCommit {
+            await commit(upTo: waiting.end, endsLine: true, mayWait: false)
+        }
         if let event = line.clearTentative() { sink.handle(event) }
         await Self.waitCancellingWith(note)
         if let ended = line.endLine() {

@@ -14,6 +14,8 @@ struct PreviewText {
     /// Characters at the start of `volatile` that final Whisper text already replaced.
     private(set) var volatileConsumed = 0
     private var volatileStart = 0.0
+    /// The last `settle` waited (see `mayWait`).
+    private var waited = false
 
     /// Takes in a result from Apple's transcriber.
     mutating func update(_ text: AttributedString, isFinal: Bool) {
@@ -44,7 +46,15 @@ struct PreviewText {
     /// Final Apple results have per-character times, so they're cut by time. Volatile results carry a
     /// single time range for the whole text, so the cut is estimated from where `end` falls in that
     /// range, then moved to where Whisper's last letters appear in Apple's text, and to punctuation.
-    mutating func settle(_ whisperText: String, from start: Double, to end: Double) -> (heard: String, fallback: String?) {
+    ///
+    /// With `mayWait`, a fallback that would end where Apple's live text ends, mid-sentence, while Apple
+    /// is still hearing speech, isn't made yet (`waits`) and nothing changes: the caller tries again
+    /// later, from the same `start`, when Apple has heard the rest (BUG.md L9).
+    mutating func settle(_ whisperText: String, from start: Double, to end: Double,
+                         mayWait: Bool = false) -> (heard: String, fallback: String?, waits: Bool) {
+        var waits = false
+        // Final results Whisper's text has now covered, unless the fallback waits
+        defer { if !waits { finals.removeAll { Self.words(in: $0, after: end).isEmpty } } }
         do {
             func letters(_ text: String) -> Int { text.filter { !Self.isPunctuation($0) }.count }
 
@@ -52,7 +62,6 @@ struct PreviewText {
             let finalsText = finals.map {
                 String(Self.words(in: $0, after: start).dropLast(Self.words(in: $0, after: end).count))
             }.joined()
-            finals.removeAll { Self.words(in: $0, after: end).isEmpty }
 
             // Apple's volatile text for this audio, by time estimate
             let characters = Array(volatile.characters)
@@ -60,8 +69,8 @@ struct PreviewText {
             volatileConsumed = min(volatileConsumed, characters.count)
             let ranges = volatile.runs.compactMap(\.audioTimeRange)
             var estimatedCut = volatileConsumed
-            if let rangeStart = ranges.first?.start.seconds, let rangeEnd = ranges.last?.end.seconds,
-               rangeStart < end {
+            let rangeEnd = ranges.last?.end.seconds
+            if let rangeStart = ranges.first?.start.seconds, let rangeEnd, rangeStart < end {
                 estimatedCut = rangeEnd <= end
                     ? characters.count
                     : max(volatileConsumed, Self.cutIndex(in: characters, at: (end - rangeStart) / (rangeEnd - rangeStart)))
@@ -77,13 +86,47 @@ struct PreviewText {
             // Apple must have heard more than a short reply, or an English "OK" would become Apple's 「はい」.
             let wrongScript = Self.hasJapanese(previewText) && !Self.hasJapanese(whisperText)
                 && letters(whisperText) <= 12 && previewLetters >= 4
-            if previewLetters >= 2, !previewContent.allSatisfy(WhisperFilter.fillerCharacters.contains),
-               letters(whisperText) * 2 < previewLetters || wrongScript {
+            let fallsBack = previewLetters >= 2 && !previewContent.allSatisfy(WhisperFilter.fillerCharacters.contains)
+                && (letters(whisperText) * 2 < previewLetters || wrongScript)
+
+            // A fallback becomes a line of its own, so it shouldn't end mid-sentence, with the rest
+            // following as another line (「いくら辰巳さ」 before Whisper's 「いくら辰巳さんが止めたって行くよ」;
+            // 「は本」「当にサンクチュアリ」「なのか」 when no speech was detected under music). It's
+            // unfinished where the time estimate falls inside Apple's text away from punctuation, or at
+            // the end of Apple's text while Apple is still hearing speech. With `mayWait` it waits for
+            // the rest (BUG.md L9).
+            let atMark = estimatedCut > volatileConsumed
+                && (Self.isPunctuation(characters[estimatedCut - 1])
+                    || estimatedCut < characters.count && Self.isPunctuation(characters[estimatedCut]))
+            let unfinished = estimatedCut > volatileConsumed && !atMark
+                && (estimatedCut < characters.count || (rangeEnd ?? 0) >= end - 0.5)
+
+            if fallsBack {
+                if mayWait, unfinished, end - start < 8 {
+                    waits = true
+                    waited = true
+                    return (heard, nil, true)
+                }
+                waited = false
                 volatileConsumed = estimatedCut
-                return (heard, heard)
+                return (heard, heard, false)
             }
 
-            if estimatedCut == characters.count || estimatedCut == volatileConsumed {
+            // After a wait, Whisper's line may start well into what Apple heard: Whisper had nothing for
+            // the audio before it. Apple's words there go in front of Whisper's line.
+            var missingStart = ""
+            if waited {
+                let head = String(whisperText.filter { !Self.isPunctuation($0) }.prefix(3))
+                if head.count == 3, let match = previewText.range(of: head) {
+                    let before = String(previewText[..<match.lowerBound])
+                    if letters(before) >= 2 { missingStart = before.trimmingCharacters(in: .whitespacesAndNewlines) }
+                }
+            }
+            waited = false
+
+            if letters(whisperText) == 0, unfinished {
+                // Whisper heard nothing to replace these words, and they run on: leave them live
+            } else if estimatedCut == characters.count || estimatedCut == volatileConsumed {
                 volatileConsumed = estimatedCut
             } else {
                 // Start from the time estimate. Counting Whisper's letters into Apple's text drifts when
@@ -114,7 +157,8 @@ struct PreviewText {
                 }
                 volatileConsumed = index
             }
-            return (heard, nil)
+            // Whisper's line with Apple's words it was missing at the start, as one line
+            return (heard, missingStart.isEmpty ? nil : missingStart + whisperText, false)
         }
     }
 

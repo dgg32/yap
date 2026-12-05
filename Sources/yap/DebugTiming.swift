@@ -177,7 +177,15 @@ enum DebugSettle {
     }
 
     private static func write(_ object: [String: Any], to file: FileHandle? = file) {
-        guard let file, var data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else { return }
+        guard let file else { return }
+        // JSONSerialization raises an Objective-C exception, which `try?` can't catch, for an infinite
+        // or NaN number, and Whisper can score a segment -inf: write those as null
+        let object = object.mapValues { value -> Any in
+            if let number = value as? Double, !number.isFinite { return NSNull() }
+            return value
+        }
+        guard JSONSerialization.isValidJSONObject(object),
+              var data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else { return }
         data.append(0x0A)
         lock.withLock { file.write(data) }
     }

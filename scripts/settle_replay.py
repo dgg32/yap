@@ -78,6 +78,7 @@ class Preview:
         self.volatile = []
         self.consumed = 0
         self.volatile_start = 0.0
+        self.waited = False
 
     @property
     def volatile_text(self):
@@ -96,19 +97,20 @@ class Preview:
             self.volatile_start = start
             self.volatile = runs
 
-    def settle(self, whisper, start, end):
+    def settle(self, whisper, start, end, may_wait=False):
+        """(heard, fallback, waits), as `PreviewText.settle`."""
         finals_text = ""
         for runs in self.finals:
             after_start, after_end = words_after(runs, start), words_after(runs, end)
             finals_text += after_start[: len(after_start) - len(after_end)]
-        self.finals = [r for r in self.finals if words_after(r, end)]
 
         chars = list(self.volatile_text)
         self.consumed = min(self.consumed, len(chars))
         timed = [r for r in self.volatile if r[1] >= 0]
         estimated = self.consumed
+        range_end = timed[-1][2] if timed else None
         if timed and timed[0][1] < end:
-            range_start, range_end = timed[0][1], timed[-1][2]
+            range_start = timed[0][1]
             estimated = len(chars) if range_end <= end else max(
                 self.consumed, cut_index(chars, (end - range_start) / (range_end - range_start))
             )
@@ -118,17 +120,44 @@ class Preview:
         preview_letters = letters(preview)
         content = [c for c in preview if not is_punctuation(c)]
         wrong_script = has_japanese(preview) and not has_japanese(whisper) and letters(whisper) <= 12 and preview_letters >= 4
-        if preview_letters >= 2 and not all(c in FILLERS for c in content) and (
+        falls_back = preview_letters >= 2 and not all(c in FILLERS for c in content) and (
             letters(whisper) * 2 < preview_letters or wrong_script
-        ):
-            self.consumed = estimated
-            return heard, heard
+        )
 
-        if estimated == len(chars) or estimated == self.consumed:
+        # Unfinished: the cut falls inside Apple's text away from punctuation, or at its end while
+        # Apple is still hearing speech. A fallback then waits, when it may.
+        at_mark = estimated > self.consumed and (
+            is_punctuation(chars[estimated - 1]) or estimated < len(chars) and is_punctuation(chars[estimated])
+        )
+        unfinished = estimated > self.consumed and not at_mark and (
+            estimated < len(chars) or (range_end or 0) >= end - 0.5
+        )
+
+        if falls_back:
+            if may_wait and unfinished and end - start < 8:
+                self.waited = True
+                return heard, None, True
+            self.waited = False
+            self.finals = [r for r in self.finals if words_after(r, end)]
+            self.consumed = estimated
+            return heard, heard, False
+        self.finals = [r for r in self.finals if words_after(r, end)]
+
+        # After a wait, Apple's words before where Whisper's line starts go in front of it
+        missing = ""
+        if self.waited:
+            head = "".join(c for c in whisper if not is_punctuation(c))[:3]
+            found = preview.find(head) if len(head) == 3 else -1
+            if found > 0 and letters(preview[:found]) >= 2:
+                missing = preview[:found].strip()
+        self.waited = False
+        if letters(whisper) == 0 and unfinished:
+            pass
+        elif estimated == len(chars) or estimated == self.consumed:
             self.consumed = estimated
         else:
             self.consumed = self.method(chars, self.consumed, estimated, whisper, finals_text)
-        return heard, None
+        return heard, (missing + whisper) if missing else None, False
 
 
 def count_cut(chars, consumed, whisper, finals_text):
@@ -229,7 +258,7 @@ def evaluate(paths, methods):
             true_cut = truth(events, i, volatile, event["end"])
             for name, preview in previews.items():
                 before = preview.consumed
-                _, fallback = preview.settle(event["whisper"], event["start"], event["end"])
+                _, fallback, _ = preview.settle(event["whisper"], event["start"], event["end"], event.get("mayWait", False))
                 if name == "current" and preview.consumed != event["consumedAfter"]:
                     mismatches += 1
                 if fallback is not None or true_cut is None or min(before, len(volatile)) >= len(volatile):
