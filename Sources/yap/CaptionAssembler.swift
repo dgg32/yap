@@ -278,7 +278,8 @@ final class CaptionAssembler {
         // A correction can change the line's length a little, so offsets are scaled to the heard line.
         let cues = splitCaption(text, start: 0, end: Double(text.count), maxLength: maxLength)
         let scale = text.isEmpty ? 1 : Double(heard.count) / Double(text.count)
-        let translations: [String?] = translation.map { shareOut($0, over: cues.map(\.text)) } ?? Array(repeating: nil, count: cues.count)
+        let translations: [String?] = translation.map { shareOut($0, over: cues.map(\.text)).map { $0.isEmpty ? nil : $0 } }
+            ?? Array(repeating: nil, count: cues.count)
         for (cue, translation) in zip(cues, translations) {
             var cueReading: String?
             if showsReading, JapaneseReading.hasKanji(cue.text) {
@@ -316,8 +317,9 @@ struct CueTimeline {
 
 /// `translation` split at word boundaries (which `NLTokenizer` finds for Chinese too) into one piece per
 /// cue, each as long as its cue in proportion, preferring cuts after the end of a sentence, then after
-/// other punctuation. A word is never cut: when there are fewer words than cues ("Yes." over two),
-/// neighbouring cues share one.
+/// other punctuation. A word is never cut or repeated: when there are fewer words than cues ("Yes." over
+/// two), each word goes on one cue, in order from the first, and the cues after them get "" (no
+/// translation). Repeating a word on each cue made the viewer read it twice ("Go", "Go", "now").
 func shareOut(_ translation: String, over cues: [String]) -> [String] {
     let count = cues.count
     guard count > 1 else { return [translation] }
@@ -332,7 +334,7 @@ func shareOut(_ translation: String, over cues: [String]) -> [String] {
     let words = zip(starts, starts.dropFirst() + [translation.endIndex]).map { String(translation[$0..<$1]) }
     let trimmed = { (text: String) in text.trimmingCharacters(in: .whitespacesAndNewlines) }
     guard words.count > count else {
-        return (0..<count).map { trimmed(words[$0 * words.count / count]) }
+        return (0..<count).map { $0 < words.count ? trimmed(words[$0]) : "" }
     }
     // Cut before word `index`, nearest each evenly spaced target, leaving a word for every piece after it
     var ends = [0]
@@ -348,7 +350,8 @@ func shareOut(_ translation: String, over cues: [String]) -> [String] {
             let bonus = last.map { "。！？.!?".contains($0) } == true ? 6.0 : last?.isPunctuation == true ? 3 : 0
             return abs(Double(lengthBefore[index]) - target) - bonus
         }
-        ends.append(candidates.min { cost($0) < cost($1) }!)
+        guard let best = candidates.min(by: { cost($0) < cost($1) }) else { break }
+        ends.append(best)
     }
     ends.append(words.count)
     return zip(ends, ends.dropFirst()).map { trimmed(words[$0..<$1].joined()) }

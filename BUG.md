@@ -12,7 +12,10 @@ round 6 fixed what it found, except C6, C8 and C9. Round 9 (2026-11-21) reviewed
 translator and the `--correct` feature; round 10 (the same day) fixed E1, E3, E4, E5 and E8 and
 measured E2. Round 11 (2026-11-28) brought over what the jp-reader project learned about
 Japanese readings (G1–G5). Round 12 (2026-12-05) restructured the output into caption events,
-ran `yap web`'s captioning in-process, fixed A5/R10, A6, J4, A3, S4, S7, C8, E7, C6, S1, C9, R13, R7, E6 and L9, and put the tests in CI. This
+ran `yap web`'s captioning in-process, fixed A5/R10, A6, J4, A3, S4, S7, C8, E7, C6, S1, C9, R13, R7, E6 and L9, and put the tests in CI.
+Round 13 (2026-12-05) reviewed the refactoring itself — the caption events, the assembler, the
+preview text and `yap web` — for errors and costs, and fixed H1, H4 and H6; H2, H3, H5 and H7
+turned out not to be bugs. This
 file lists what is **still open**, then a one-line record of what was fixed, then what was checked
 and is *not* a bug. The full write-ups of fixed findings, with their measurements, are in git
 history (`git log -p BUG.md`).
@@ -75,6 +78,9 @@ from a language other than the one being recognised. Fine until someone asks for
 
 | ID | Round | Was | Fix |
 |---|---|---|---|
+| H1 | 13 | A translation with fewer words than cues was repeated on them: "Go now" over three cues read "Go", "Go", "now" | `shareOut` gives each word to one cue, in order from the first; the cues after the last word have no translation ("Go", "now", —). |
+| H4 | 13 | The vocabulary prompt was fitted to 160 tokens by trying every shorter list, re-tokenizing each (quadratic in the list) | The list is tokenized whole once, and only if it's too long, the longest prefix that fits is found by halving (8 tokenizations for 200 terms). The same terms are kept: 14 of a 200-term test list, before and after. |
+| H6 | 13 | `shareOut` force-unwrapped the best cut of a range that only an invariant kept non-empty | `guard let … else { break }`. |
 | L9 | 12 | Reported: long lines occasionally went missing in live use (anime with music) | Three 6-minute episodes with `--vocabulary`, every log on, and Apple's final results lined up against the captions (`YAP_DEBUG_SEGMENTS`, `YAP_DEBUG_SETTLE`). No Whisper line was lost to a filter. What happened instead: (1) where the voice detector heard no speech under music, or Whisper heard little, Apple's fallback came out in pieces, one per pass (「は本」「当にサンクチュアリ」「なのか」; 「まさかそんなバ」「鹿な」), easy to miss as a line. A fallback now waits, up to 8 s, while Apple is still mid-sentence or the cut falls away from punctuation, then comes out whole; and after a wait, Apple's words before where Whisper's line starts go in front of it (「アーデス様は心優しきお方」). Fallbacks on the three episodes: 48, many fragments → 34, mostly whole sentences; Apple's text missing from the captions: none over 8 letters but one where Whisper skipped the middle of a line, which isn't recovered. (2) `YAP_DEBUG_SEGMENTS` crashed yap when Whisper scored a segment -inf (`JSONSerialization` raises an Objective-C exception): such numbers are now written as null. |
 | E6 | 12 | `Tests/readings.txt`'s runs were made with the `--topic` prototype, which no longer exists, so the fixture couldn't be re-measured | `scripts/read_aloud.py` reads each passage with `say -v Kyoko`, plays it to yap with `--input`, and heads the run with its command. New baseline with default settings: 9.0% CER, 6.1% reading CER over the three passages (the `--topic` runs, with another voice: 8.5% and 5.1%, not comparable). |
 | C9 | 12 | Pieces of a line were joined with a space only between two ASCII characters, so "…" + "Hello" gave "…Hello" | `LineBuilder.needsSpace`: a space between any two non-Japanese pieces after a letter, digit or punctuation, except after an opening bracket or quote; never next to Japanese. |
@@ -89,7 +95,7 @@ from a language other than the one being recognised. Fine until someone asks for
 | J4 | 12 | Apple's live (volatile) text was cut by counting Whisper's letters into it, which drifts when the two spell the same words differently (黄金聖闘士, おうごんせいとうし); the time estimate was only used when counting couldn't be | The cut starts from the time estimate, moves to where Whisper's last 3 letters also appear in Apple's text within 8 characters, then snaps to punctuation. Measured with `YAP_DEBUG_SETTLE` logs of four 3-minute drama clips and `scripts/settle_replay.py`, which takes the true cut from the per-character times of Apple's later final results: within a letter on 87 % of 87 cuts (was 77 %), mean error 0.82 letters (was 2.06). A volatile result's single time range starts at the start of the stretch, before the speech, and includes pauses, so the time estimate alone is not enough (79 %, 1.06). `harness/settle/`, which copied the old code, is gone. |
 | A3 | 12 | A line said twice in a row was dropped as a Whisper loop (`isNearDuplicate` against the last 3 lines) | A near-duplicate's audio is decoded again without the previous line as the prompt. If Whisper hears it again, the speaker said it again and it's kept; if not, the prompt made Whisper loop and it's dropped as before. The extra decode only happens for near-duplicates: once in 13.5 minutes of drama, a real 「ありがとうございます」 twice that Apple's transcriber also heard twice and the old code dropped. Synthesised repeats (`say -v Kyoko`, below) are all kept. No real prompt loop was found in the drama, episode openings or TV recordings available, so dropping one is untested on real audio. |
 | A5 / R10 | 12 | Text output read and translated whole sentences; subtitle output translated each Whisper line and read each cue on its own, so `yap listen` and `yap listen --srt` gave the same audio different translations and readings | Both layouts build lines with the same rule (sentence end, long pause, 80 columns). Subtitle output corrects, translates and reads each line once, then cuts it into cues: a cue's time comes from the Whisper lines it was made of (`CueTimeline`; at a boundary a cue starts when the next one starts, so none is shown over the pause), and its reading is its share of the line's reading. Text output is unchanged on two drama clips. Subtitle cues now wait for the end of the line rather than each Whisper line, which on those clips was the same moment. |
-| A6 | 12 | A short translation over several cues: the report said a cue was left without one, but `splitEvenly` actually cut inside words to make enough pieces ("Yes." over two cues: 「Ye」「s.」) | `shareOut` cuts only between words. Pieces are sized in proportion to their cues and prefer the end of a sentence, then other punctuation, so 托你的福 (おかげで) goes with the cue that starts with おかげで, as on a drama clip where an even split put it on the cue before. With fewer words than cues, neighbouring cues share a word. |
+| A6 | 12 | A short translation over several cues: the report said a cue was left without one, but `splitEvenly` actually cut inside words to make enough pieces ("Yes." over two cues: 「Ye」「s.」) | `shareOut` cuts only between words. Pieces are sized in proportion to their cues and prefer the end of a sentence, then other punctuation, so 托你的福 (おかげで) goes with the cue that starts with おかげで, as on a drama clip where an even split put it on the cue before. With fewer words than cues, neighbouring cues shared a word, which repeated it (H1). |
 | G1 | 11 | `--reading` came only from macOS's tokenizer, which gets counters, dates and context readings wrong (1日 1か, 4文目 4あやめ, 担がされる たん, 人気のない にんき, 派遣の方 ほう): 17 of 35 right on the new `Tests/reading_golden.txt` | With `--translator llm` or `--correct`, the same request returns a `reading`. The model gets the dictionary's reading of each kanji word and changes only the wrong ones, as jp-reader's AI check picks among dictionary readings. Measured: 29–34/35 with glm-5.3-flash, 33–34 with gpt-6-luna. Two other prompts were rejected: the whole line's dictionary reading as a hint (26/35, the model copied its mistakes), and no hint (32/35, but about 17 ordinary words misread in 80 corpus sentences: 罪 つい, 執務室 しむしつ). `AlignedReading` refuses a reading that changes anything but the kanji (and digits next to them), so the model can't rewrite the line under cover of reading it. The dictionary's reading is the fallback. |
 | G2 | 11 | Names fixed by `--correct` were forgotten once they left the 4 lines of context, and the LLM never saw the vocabulary | The session's fixes (構成→更生) and context readings of two-kanji words (正道=まさみち) go with every request, the most recent 30 of each (jp-reader's 前出). The LLM gets the vocabulary terms. Words the model read as the dictionary does in the same line aren't remembered, and neither are numbers (一九九五年). |
 | G3 | 11 | No way to fix how a name is read | `--vocabulary` lines take `term=reading` (一輝=かずき), like jp-reader's 📌 pins. The pin applies to the dictionary's reading, to `soundsAlike` (a fix is kept if the sounds match with the pins or without them: 和樹 → 一輝), and to the prompt. |
@@ -271,6 +277,47 @@ Recorded so they aren't re-investigated.
   from rapidfuzz gives the same edit count as the old hand-written DP (checked on 5 000 random
   pairs); only the split of equally short alignments into substitutions, deletions and
   insertions can differ.
+* **Round 13 — the refactoring keeps the promises of the fixes it replaced.** The cut logic moved
+  out of `ApplePreview` into `PreviewText`, a value with no transcriber, so it can be tested on
+  made-up timed results ✓; the `settle` behaviour the same ✓. The line building moved into
+  `LineBuilder` ✓ and `CueTimeline` ✓, and a cue's time comes from the Whisper lines it was made
+  of ✓. The subtitle path builds its lines with the same rule as the text path ✓, so the two
+  translate and read the same unit ✓ (A5/R10).
+* **Round 13 — `PreviewText` doesn't crash on a shortened volatile result.** Apple can revise a
+  volatile result to be shorter than what was already consumed ✓, and `settle` clamps the
+  consumed count ✓; `text(after:)` reads it with `dropFirst` ✓, which returns an empty string
+  rather than trapping when the count is past the end ✓. Checked with a 5-character consumed
+  count and a 2-character result.
+* **Round 13 — the web server's request handling is sound for a local-only server.** The listener
+  is loopback-only ✓, requests are checked against the `Host` and `Origin` headers (DNS
+  rebinding) ✓, POSTs must be JSON ✓, the body is capped at 1 MB ✓, and a header without its
+  terminator is dropped at 64 KiB ✓. The settings reach `yap listen` as an argument array, not
+  through a shell ✓, so a setting can't inject an argument ✓.
+* **Round 13 — the cues' times don't overlap and don't cover the pauses.** `CueTimeline` gives a
+  cue that ends at a Whisper-line boundary the *previous* line's end and a cue that starts there
+  the *next* line's start ✓, so no cue is shown over the pause between them ✓. A cue shorter than
+  a second is lengthened to one, never into the next cue ✓ (R13).
+* **Round 13 — the vocabulary prompt keeps whole terms.** The prompt is fitted to Whisper's
+  160-token limit by shortening the vocabulary by *terms* ✓, not by cutting one in the middle ✓,
+  and the terms left out are named on stderr ✓ (V1).
+* **Round 13 — the event stream is one JSON object per line.** `EventStreamSink` writes each event
+  as a single line ✓ and leaves out the events the stream doesn't carry (the cues and the
+  finished marker) ✓, so `yap web` can read it a line at a time ✓.
+* **Round 13 — H2: the web session's whole history is replayed to a new page on purpose.** The
+  page's Download button exports the transcript from the lines it was sent, so replaying only the
+  last events would cut the download after a reload. The server listens on loopback only, where a
+  few MB (the 20 000-event cap) arrives in milliseconds.
+* **Round 13 — H3: the tentative decode's cost doesn't grow with the utterance.** Without a pause,
+  speech is split at 10 s, and Whisper's encoder always runs on a padded 30 s window, so decoding
+  only the last few seconds would save some decoder steps, not the encoder pass. The +35 % of
+  `--no-preview` is the cost of one decode a second; making it cheaper means decoding less often,
+  which C6 already tuned.
+* **Round 13 — H5: a web session's `Run` is freed.** The task's closure holds the `Run` and the `Run`
+  holds the task, but a finished task releases its closure, which breaks the cycle. Checked with a
+  standalone program: the object is freed once the task ends.
+* **Round 13 — H7: the terminal doesn't keep every line's text.** `notesDone` is sent for every line,
+  synchronously after the line when there are no notes (`emitNotes`), and it clears the line's
+  entry.
 
 ---
 

@@ -154,15 +154,19 @@ extension Listen {
         }
         // Every prompt token is one more decoder step on every decode, so the list is capped. Whole
         // terms are kept from the top of the file, so a long file loses its last terms, not its first.
-        var vocabularyTokens: [Int] = []
-        var keptTerms = 0
-        for count in stride(from: vocabulary.count, through: 1, by: -1) {
-            let candidate = tokens(vocabulary.prefix(count).joined(separator: "、"), limit: .max)
-            if candidate.count <= 160 {
-                vocabularyTokens = candidate
-                keptTerms = count
-                break
+        // The longest prefix of terms that fits, found by halving: a prefix with more terms never has
+        // fewer tokens, and trying every length re-tokenized the whole list each time.
+        func vocabularyPrompt(_ count: Int) -> [Int] { tokens(vocabulary.prefix(count).joined(separator: "、"), limit: .max) }
+        var vocabularyTokens = vocabularyPrompt(vocabulary.count)
+        var keptTerms = vocabulary.count
+        if vocabularyTokens.count > 160 {
+            var fits = 0, tooLong = vocabulary.count
+            while tooLong - fits > 1 {
+                let middle = (fits + tooLong) / 2
+                if vocabularyPrompt(middle).count <= 160 { fits = middle } else { tooLong = middle }
             }
+            vocabularyTokens = vocabularyPrompt(fits)
+            keptTerms = fits
         }
         if keptTerms < vocabulary.count {
             control.notify(

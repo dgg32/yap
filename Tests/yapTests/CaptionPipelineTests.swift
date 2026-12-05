@@ -190,9 +190,11 @@ final class RecordingSink: CaptionSink {
         #expect(timeline.time(atCharacter: 9, startingCue: false) == 5)
     }
 
-    @Test func shortTranslationIsSharedByNeighbouringCues() {
-        #expect(shareOut("Yes.", over: ["はい", "そう"]) == ["Yes.", "Yes."])
-        #expect(shareOut("Go now", over: ["行", "け", "今"]) == ["Go", "Go", "now"])
+    /// H1: each word goes on one cue, never repeated; the cues after the last word have no translation
+    @Test func shortTranslationIsNotRepeated() {
+        #expect(shareOut("Yes.", over: ["はい", "そう"]) == ["Yes.", ""])
+        #expect(shareOut("Go now", over: ["行", "け", "今"]) == ["Go", "now", ""])
+        #expect(shareOut("Go now", over: ["行け", "今"]) == ["Go", "now"])
         let english = "If you bring back the head of Athena, I will free you from the world of death."
         #expect(shareOut(english, over: ["一二三", "一二三", "一二三"]).joined(separator: " ") == english)
         // A long word is never cut, even when it makes the pieces uneven
