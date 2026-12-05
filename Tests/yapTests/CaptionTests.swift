@@ -61,8 +61,8 @@ import Testing
 
     /// The live line breaks at 80 columns, so 40 Japanese characters already fill it.
     @Test func lineWidthCountsColumns() {
-        var line = LiveLine()
-        line.appendFinal(String(repeating: "聖", count: 40), endsLine: false)
+        var line = LineBuilder()
+        _ = line.appendFinal(String(repeating: "聖", count: 40), endsLine: false)
         #expect(line.openWidth == 80)
     }
 }

@@ -1,60 +1,320 @@
+import CoreMedia
 import Foundation
 
-// MARK: - CaptionEvents
+// MARK: - CaptionEvent
 
-/// Machine-readable caption output for `yap listen --event-stream`, which `yap web` reads: one JSON
-/// object per line on stdout instead of the terminal's redrawn text.
+/// What `yap listen` produces, independent of how it's shown. The caption engine only emits these;
+/// a `CaptionSink` turns them into terminal text, subtitle cues or the JSON event stream.
+enum CaptionEvent {
+    enum NoteKind: String {
+        case correction, reading, translation
+    }
+
+    /// Audio is being transcribed.
+    case listening
+    /// The line in progress changed: its final text so far and the in-progress words after it.
+    case live(final: String, tentative: String)
+    /// A line ended. Ids count up from 1.
+    case line(id: Int, text: String)
+    /// A note for an ended line. A reading carries `ruby`: `[[text, reading]]` pieces, where the reading
+    /// is present only for kanji.
+    case note(line: Int, kind: NoteKind, text: String, ruby: [[String]]? = nil)
+    /// The line has all the notes it will get.
+    case notesDone(line: Int)
+    /// A timed subtitle cue (SRT, VTT, JSON output).
+    case cue(Cue)
+    /// Whether lines are being translated, which the terminal shows by coloring the original text.
+    case translatorActive(Bool)
+    /// No more events follow.
+    case finished
+}
+
+struct Cue {
+    struct Word {
+        var text: String
+        var timeRange: CMTimeRange
+    }
+
+    var timeRange: CMTimeRange
+    var text: String
+    var reading: String?
+    var translation: String?
+    var words: [Word]?
+}
+
+// MARK: - CaptionSink
+
+@MainActor
+protocol CaptionSink: AnyObject {
+    /// Whether the sink shows in-progress text, so the engine should produce it.
+    var wantsLiveText: Bool { get }
+    func handle(_ event: CaptionEvent)
+}
+
+/// The sink for `yap listen`'s output options.
+@MainActor
+func makeCaptionSink(format: OutputFormat, eventStream: Bool, locale: Locale) -> CaptionSink {
+    if eventStream { return EventStreamSink() }
+    if format == .txt { return TerminalSink(redraw: isatty(STDOUT_FILENO) != 0) }
+    return SubtitleSink(format: format, locale: locale)
+}
+
+// MARK: - EventStreamSink
+
+/// Machine-readable output for `yap listen --event-stream`, which `yap web` reads: one JSON object per
+/// line on stdout.
 ///
-/// - `{"type":"status","state":"listening"}` once audio is being transcribed.
-/// - `{"type":"live","final":"…","tentative":"…"}` whenever the line in progress changes: its final
-///   text so far and the in-progress words after it.
-/// - `{"type":"line","id":3,"text":"…"}` when a line ends. Ids count up from 1.
-/// - `{"type":"note","line":3,"kind":"correction|reading|translation","text":"…"}` as a line's notes
-///   arrive, after the line. A reading carries `ruby`: `[[text, reading]]` pieces, where the reading
-///   is present only for kanji.
-/// - `{"type":"notesDone","line":3}` once a line has all the notes it will get.
-final class CaptionEvents: @unchecked Sendable {
-    /// Set when `--event-stream` is on.
-    nonisolated(unsafe) static var current: CaptionEvents?
-
-    private let lock = NSLock()
-    private var linesEnded = 0
-
-    func status(_ state: String) {
-        emit(["type": "status", "state": state])
+/// - `{"type":"status","state":"listening"}`
+/// - `{"type":"live","final":"…","tentative":"…"}`
+/// - `{"type":"line","id":3,"text":"…"}`
+/// - `{"type":"note","line":3,"kind":"correction|reading|translation","text":"…","ruby":[[…]]}`
+/// - `{"type":"notesDone","line":3}`
+final class EventStreamSink: CaptionSink {
+    private struct Wire: Encodable {
+        var type: String
+        var state: String?
+        var final: String?
+        var tentative: String?
+        var id: Int?
+        var line: Int?
+        var kind: String?
+        var text: String?
+        var ruby: [[String]]?
     }
 
-    func live(final: String, tentative: String) {
-        emit(["type": "live", "final": final, "tentative": tentative])
-    }
+    private let encoder: JSONEncoder = {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        return encoder
+    }()
 
-    /// Reports an ended line and returns its id.
-    @discardableResult
-    func lineEnded(_ text: String) -> Int {
-        let id = lock.withLock {
-            linesEnded += 1
-            return linesEnded
+    var wantsLiveText: Bool { true }
+
+    func handle(_ event: CaptionEvent) {
+        let wire: Wire
+        switch event {
+        case .listening:
+            wire = Wire(type: "status", state: "listening")
+        case let .live(final, tentative):
+            wire = Wire(type: "live", final: final, tentative: tentative)
+        case let .line(id, text):
+            wire = Wire(type: "line", id: id, text: text)
+        case let .note(line, kind, text, ruby):
+            wire = Wire(type: "note", line: line, kind: kind.rawValue, text: text, ruby: ruby)
+        case let .notesDone(line):
+            wire = Wire(type: "notesDone", line: line)
+        case .cue, .translatorActive, .finished:
+            return
         }
-        emit(["type": "line", "id": id, "text": text])
-        return id
-    }
-
-    func note(line: Int, kind: String, text: String, ruby: [[String]]? = nil) {
-        var event: [String: Any] = ["type": "note", "line": line, "kind": kind, "text": text]
-        if let ruby { event["ruby"] = ruby }
-        emit(event)
-    }
-
-    func notesDone(line: Int) {
-        emit(["type": "notesDone", "line": line])
-    }
-
-    private func emit(_ event: [String: Any]) {
-        guard var data = try? JSONSerialization.data(withJSONObject: event, options: [.withoutEscapingSlashes]) else { return }
+        guard var data = try? encoder.encode(wire) else { return }
         data.append(0x0A)
-        lock.withLock {
-            FileHandle.standardOutput.write(data)
+        FileHandle.standardOutput.write(data)
+    }
+}
+
+// MARK: - TerminalSink
+
+/// Live text output. A line holds final text followed by dimmed tentative text, redrawn in place as
+/// either changes, and its notes print under it as they arrive. When stdout is not a terminal, only
+/// final text and notes are printed, one line at a time.
+final class TerminalSink: CaptionSink {
+    private let redraw: Bool
+    /// Terminal rows the current line occupies.
+    private var rows = 0
+    /// The line in progress, as last drawn.
+    private var open = ""
+    private var tentative = ""
+    /// ANSI color code for final text, or nil for the terminal's default color.
+    private var finalColor: Int?
+    private var lastLineID = 0
+    private var lineTexts: [Int: String] = [:]
+    /// Lines that have had a note printed (and so their heading, if they needed one).
+    private var noted: Set<Int> = []
+
+    init(redraw: Bool) {
+        self.redraw = redraw
+    }
+
+    var wantsLiveText: Bool { redraw }
+
+    func handle(_ event: CaptionEvent) {
+        switch event {
+        case .listening, .cue:
+            break
+        case let .live(final, tentative):
+            open = final
+            self.tentative = tentative
+            draw(endingLine: false)
+        case let .line(id, text):
+            open = text
+            tentative = ""
+            draw(endingLine: true)
+            lastLineID = id
+            lineTexts[id] = text
+        case let .note(line, kind, text, _):
+            // A note that arrives after a later line has ended is headed by the start of its own line
+            // (dimmed), so it isn't read as the later line's
+            if noted.insert(line).inserted, lastLineID > line, let lineText = lineTexts[line] {
+                let head = lineText.count > 16 ? "\(lineText.prefix(16))…" : lineText
+                printNote("↑ \(head)", color: 2)
+            }
+            switch kind {
+            case .correction: printNote("✎ \(text)", color: 32)
+            case .reading: printNote(text, color: 33)
+            case .translation: printNote(text)
+            }
+        case let .notesDone(line):
+            lineTexts[line] = nil
+            noted.remove(line)
+        case let .translatorActive(active):
+            // With a translation, the original text is shown in cyan and the translation in the default color
+            finalColor = active ? 36 : nil
+        case .finished:
+            print()
         }
+    }
+
+    /// Prints a note line under the last ended line, in `color` (an ANSI color code, or nil for the
+    /// terminal's default color). The current line, if any, is drawn again below it.
+    private func printNote(_ note: String, color: Int? = nil) {
+        defer { fflush(stdout) }
+        guard redraw else {
+            print(note)
+            return
+        }
+        if rows > 1 { print("\u{1B}[\(rows - 1)A", terminator: "") }
+        print("\r\u{1B}[J\(Self.colored(note, color))")
+        rows = 0
+        draw(endingLine: false)
+    }
+
+    private func draw(endingLine: Bool) {
+        defer { fflush(stdout) }
+        guard redraw else {
+            if endingLine {
+                print(open)
+                open = ""
+            }
+            return
+        }
+        // Erase the line, which may have wrapped over several rows: move up to its first row,
+        // return to column 0, and clear to the end of the screen. Then draw it again.
+        if rows > 1 { print("\u{1B}[\(rows - 1)A", terminator: "") }
+        print("\r\u{1B}[J\(Self.colored(open, finalColor))", terminator: "")
+        if !tentative.isEmpty {
+            print("\u{1B}[2m\(tentative)\u{1B}[0m", terminator: "")
+        }
+        if endingLine {
+            print()
+            open = ""
+            rows = 0
+        } else {
+            rows = open.isEmpty && tentative.isEmpty ? 0 : terminalRows(for: open + tentative)
+        }
+    }
+
+    private static func colored(_ text: String, _ color: Int?) -> String {
+        guard let color, !text.isEmpty else { return text }
+        return "\u{1B}[\(color)m\(text)\u{1B}[0m"
+    }
+}
+
+// MARK: - SubtitleSink
+
+/// SRT, VTT or JSON output: a header, the cues as they come, and a footer.
+final class SubtitleSink: CaptionSink {
+    private let format: OutputFormat
+    private let locale: Locale
+    private var segmentIndex = 0
+
+    init(format: OutputFormat, locale: Locale) {
+        self.format = format
+        self.locale = locale
+    }
+
+    var wantsLiveText: Bool { false }
+
+    func handle(_ event: CaptionEvent) {
+        switch event {
+        case .listening:
+            if let header = format.header(locale: locale) {
+                print(header)
+            }
+        case let .cue(cue):
+            if segmentIndex > 0, let sep = format.segmentSeparator {
+                print(sep, terminator: "")
+            }
+            segmentIndex += 1
+            print(
+                format.formatSegment(
+                    index: segmentIndex,
+                    timeRange: cue.timeRange,
+                    text: cue.text,
+                    words: cue.words?.map { ($0.text, $0.timeRange) },
+                    reading: cue.reading,
+                    translation: cue.translation
+                ),
+                terminator: ""
+            )
+            fflush(stdout)
+        case .finished:
+            if segmentIndex > 0 { print() }
+            if let footer = format.footer {
+                print(footer)
+            }
+        case .live, .line, .note, .notesDone, .translatorActive:
+            break
+        }
+    }
+}
+
+// MARK: - LineBuilder
+
+/// The text line in progress: final text, which can grow without ending the line, followed by
+/// tentative text. Each change returns the event that reports it.
+struct LineBuilder {
+    private(set) var open = ""
+    private(set) var tentative = ""
+    private(set) var linesEnded = 0
+
+    /// Columns the final text on the current line takes in a terminal.
+    var openWidth: Int { displayWidth(of: open) }
+
+    mutating func showTentative(_ text: String) -> CaptionEvent {
+        tentative = text
+        return .live(final: open, tentative: text)
+    }
+
+    /// Removes the tentative text, keeping the line's final text; nil if there was none.
+    mutating func clearTentative() -> CaptionEvent? {
+        guard !tentative.isEmpty else { return nil }
+        tentative = ""
+        return .live(final: open, tentative: "")
+    }
+
+    /// Adds final text to the current line, ending the line if `endsLine` (`.line`), else `.live`.
+    mutating func appendFinal(_ text: String, endsLine: Bool) -> CaptionEvent {
+        // Japanese needs no space between the pieces of a line, but English words do
+        if let last = open.last, let first = text.first, last.isASCII, first.isASCII,
+           last.isLetter || last.isNumber || last.isPunctuation, first.isLetter || first.isNumber {
+            open += " "
+        }
+        open += text
+        guard endsLine else { return .live(final: open, tentative: tentative) }
+        return end()
+    }
+
+    /// Ends the current line if it has final text.
+    mutating func endLine() -> CaptionEvent? {
+        open.isEmpty ? nil : end()
+    }
+
+    private mutating func end() -> CaptionEvent {
+        linesEnded += 1
+        let event = CaptionEvent.line(id: linesEnded, text: open)
+        open = ""
+        tentative = ""
+        return event
     }
 }
 

@@ -106,7 +106,7 @@ tool's actual version without anything noticing.
 <a id="c9"></a>
 ### C9 — Low: a space is only inserted between two ASCII pieces of a line
 
-`LiveLine.appendFinal` joins the pieces of a line:
+`LineBuilder.appendFinal` (in `CaptionEvents.swift`) joins the pieces of a line:
 
 ```swift
 if let last = open.last, let first = text.first, last.isASCII, first.isASCII,

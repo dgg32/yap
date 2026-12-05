@@ -143,7 +143,6 @@ struct Listen: AsyncParsableCommand {
     }
 
     @MainActor mutating func run() async throws {
-        if eventStream { CaptionEvents.current = CaptionEvents() }
         var terms = Vocabulary()
         if let vocabulary {
             let contents: String
@@ -208,31 +207,25 @@ struct Listen: AsyncParsableCommand {
         try await analyzer.start(inputSequence: inputSequence)
 
         onInterrupt(shutdown)
-        CaptionEvents.current?.status("listening")
+        let sink = makeCaptionSink(format: outputFormat, eventStream: eventStream, locale: locale)
+        sink.handle(.listening)
 
         // Stream results as they arrive
-        let format = outputFormat
-        let sentenceMaxLength = maxLength
-        if format == .txt {
-            var line = LiveLine()
+        if outputFormat == .txt {
+            var line = LineBuilder()
             for try await result in transcriber.results {
                 let text = String(result.text.characters)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !text.isEmpty else { continue }
-                line.show(text, isFinal: result.isFinal)
+                sink.handle(result.isFinal ? line.appendFinal(text, endsLine: true) : line.showTentative(text))
             }
-            print()
         } else {
-            if let header = format.header(locale: locale) {
-                print(header)
-            }
             let includeWords = wordTimestamps
-            var segmentIndex = 0
             for try await result in transcriber.results {
                 guard result.isFinal else { continue }
                 for chunk in result.text.splitAtTimeGaps(threshold: 1.5) {
                     let allWords = includeWords ? chunk.wordTimestamps() : nil
-                    for sentence in chunk.sentences(maxLength: sentenceMaxLength) {
+                    for sentence in chunk.sentences(maxLength: maxLength) {
                         guard let timeRange = sentence.audioTimeRange else { continue }
                         let text = String(sentence.characters).trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !text.isEmpty else { continue }
@@ -240,20 +233,12 @@ struct Listen: AsyncParsableCommand {
                             $0.timeRange.start.seconds >= timeRange.start.seconds
                                 && $0.timeRange.end.seconds <= timeRange.end.seconds
                         }
-                        if segmentIndex > 0, let sep = format.segmentSeparator {
-                            print(sep, terminator: "")
-                        }
-                        segmentIndex += 1
-                        print(format.formatSegment(index: segmentIndex, timeRange: timeRange, text: text, words: words), terminator: "")
-                        fflush(stdout)
+                        sink.handle(.cue(Cue(timeRange: timeRange, text: text, words: words?.map { Cue.Word(text: $0.text, timeRange: $0.timeRange) })))
                     }
                 }
             }
-            if segmentIndex > 0 { print() }
-            if let footer = format.footer {
-                print(footer)
-            }
         }
+        sink.handle(.finished)
     }
 }
 
@@ -378,122 +363,6 @@ func onInterrupt(_ shutdown: @escaping @Sendable () async -> Void) {
             tcsetattr(STDIN_FILENO, TCSANOW, &savedTermios)
         }
         await shutdown()
-    }
-}
-
-/// Prints live text output. A line holds final text followed by dimmed tentative text, redrawn in
-/// place as either changes. Final text can be added to a line without ending it, so the tentative
-/// text continues right after it on the same line. When stdout is not a terminal, only final text
-/// is printed, one line at a time.
-struct LiveLine {
-    private let redraw = isatty(STDOUT_FILENO) != 0
-    /// Terminal rows the current line occupies.
-    private var rows = 0
-    /// Final text on the current line, which hasn't ended yet.
-    private var open = ""
-    private var tentative = ""
-    /// ANSI color code for final text, or nil for the terminal's default color.
-    var finalColor: Int?
-
-    /// Terminal columns the final text on the current line takes.
-    var openWidth: Int { displayWidth(of: open) }
-
-    mutating func show(_ text: String, isFinal: Bool) {
-        if isFinal {
-            appendFinal(text, endsLine: true)
-        } else {
-            tentative = text
-            draw(endingLine: false)
-        }
-    }
-
-    /// Adds final text to the current line, ending the line if `endsLine`. Returns the ended line's text.
-    @discardableResult
-    mutating func appendFinal(_ text: String, endsLine: Bool) -> String? {
-        // Japanese needs no space between the pieces of a line, but English words do
-        if let last = open.last, let first = text.first, last.isASCII, first.isASCII,
-           last.isLetter || last.isNumber || last.isPunctuation, first.isLetter || first.isNumber {
-            open += " "
-        }
-        open += text
-        guard endsLine else {
-            draw(endingLine: false)
-            return nil
-        }
-        let ended = open
-        tentative = ""
-        draw(endingLine: true)
-        return ended
-    }
-
-    /// Removes the tentative text, keeping the line's final text.
-    mutating func clear() {
-        guard !tentative.isEmpty else { return }
-        tentative = ""
-        draw(endingLine: false)
-    }
-
-    /// Ends the current line if it has final text. Returns the ended line's text.
-    @discardableResult
-    mutating func endLine() -> String? {
-        guard !open.isEmpty else { return nil }
-        let ended = open
-        tentative = ""
-        draw(endingLine: true)
-        return ended
-    }
-
-    /// Prints a note line (such as a translation) under the last ended line, in `color` (an ANSI color
-    /// code, or nil for the terminal's default color). The current line, if any, is drawn again below it.
-    mutating func printNote(_ note: String, color: Int? = nil) {
-        defer { fflush(stdout) }
-        guard redraw else {
-            print(note)
-            return
-        }
-        if rows > 1 { print("\u{1B}[\(rows - 1)A", terminator: "") }
-        print("\r\u{1B}[J\(Self.colored(note, color))")
-        rows = 0
-        draw(endingLine: false)
-    }
-
-    private mutating func draw(endingLine: Bool) {
-        if let events = CaptionEvents.current {
-            if endingLine {
-                events.lineEnded(open)
-                open = ""
-            } else {
-                events.live(final: open, tentative: tentative)
-            }
-            return
-        }
-        defer { fflush(stdout) }
-        guard redraw else {
-            if endingLine {
-                print(open)
-                open = ""
-            }
-            return
-        }
-        // Erase the line, which may have wrapped over several rows: move up to its first row,
-        // return to column 0, and clear to the end of the screen. Then draw it again.
-        if rows > 1 { print("\u{1B}[\(rows - 1)A", terminator: "") }
-        print("\r\u{1B}[J\(Self.colored(open, finalColor))", terminator: "")
-        if !tentative.isEmpty {
-            print("\u{1B}[2m\(tentative)\u{1B}[0m", terminator: "")
-        }
-        if endingLine {
-            print()
-            open = ""
-            rows = 0
-        } else {
-            rows = open.isEmpty && tentative.isEmpty ? 0 : terminalRows(for: open + tentative)
-        }
-    }
-
-    private static func colored(_ text: String, _ color: Int?) -> String {
-        guard let color, !text.isEmpty else { return text }
-        return "\u{1B}[\(color)m\(text)\u{1B}[0m"
     }
 }
 
