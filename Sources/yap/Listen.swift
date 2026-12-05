@@ -43,7 +43,10 @@ struct Listen: AsyncParsableCommand {
     ) var fast: Bool = true
 
     @Option(
-        help: "Path to a text file of names and terms to expect, one per line (lines starting with # are ignored)."
+        help: ArgumentHelp(
+            "Path to a text file of names and terms to expect, one per line (lines starting with # are ignored).",
+            discussion: "A term can carry its reading after =, as in 一輝=かずき: --reading then reads it that way, --correct accepts fixes to it by that sound, and the LLM is told to keep it."
+        )
     ) var vocabulary: String?
 
     @Option(
@@ -73,13 +76,36 @@ struct Listen: AsyncParsableCommand {
     @Option(
         help: ArgumentHelp(
             "With --engine whisper, translate each final line into this language (e.g. en, zh-Hans, zh-Hant).",
-            discussion: "Uses Apple's on-device translation. Install the languages first in System Settings > General > Language & Region > Translation Languages."
+            discussion: "By default uses Apple's on-device translation (see --translator). Install the languages first in System Settings > General > Language & Region > Translation Languages."
         )
     ) var translate: String?
+
+    @Option(
+        help: ArgumentHelp(
+            "With --translate, which translator to use: apple (on-device) or llm (a chat model through OpenCode).",
+            discussion: "llm reads OPENCODE_API_KEY, and optionally OPENCODE_MODEL (default gpt-6-luna), OPENCODE_BASE_URL and OPENCODE_REASONING_EFFORT, from the environment or a .env file in the current directory or ~/.config/yap/. Each line is sent with the previous few lines as context. Lines it fails on fall back to Apple's translation when its languages are installed."
+        )
+    ) var translator: TranslatorBackend = .apple
+
+    @Flag(
+        help: ArgumentHelp(
+            "With --engine whisper and Japanese, have the LLM fix misheard words in each final line (e.g. 構成 → 更生).",
+            discussion: "Uses the same OpenCode settings as --translator llm, and with --translate the same request translates the line too. Only corrections that read exactly the same as what Whisper heard (homophones in different kanji) are kept. In text output, a corrected line is printed in green under the original; in SRT, VTT and JSON it replaces it. YAP_DEBUG_FILTERS=1 logs every correction."
+        )
+    ) var correct: Bool = false
 
     @Flag(
         help: "With --engine whisper, show the hiragana reading of each final line that has kanji."
     ) var reading: Bool = false
+
+    @Option(
+        name: .customLong("no-filter"),
+        help: ArgumentHelp(
+            "With --engine whisper, turn off a check that drops final lines: \(WhisperFilter.Check.allCases.map(\.rawValue).joined(separator: ", ")). Repeatable.",
+            discussion: "hallucination drops stock phrases Whisper invents on silence and lines of fillers; confidence, lines Whisper is very unsure of; compression and repetition, Whisper looping; vocabulary, the --vocabulary list read back; duplicate, a line repeating a recent one that isn't heard again on its own. With the preview, Apple's text fills in a dropped line. YAP_DEBUG_FILTERS=1 logs every line dropped and why.",
+            valueName: "check"
+        )
+    ) var noFilter: [WhisperFilter.Check] = []
 
     @Option(
         help: ArgumentHelp(
@@ -92,20 +118,50 @@ struct Listen: AsyncParsableCommand {
         help: "With --input, how many times faster than real time to play the file."
     ) var inputSpeed: Double = 1
 
+    @Flag(
+        help: ArgumentHelp("Write captions as JSON events, one per line, for yap web.", visibility: .hidden)
+    ) var eventStream: Bool = false
+
     func validate() throws {
+        if eventStream, outputFormat != .txt {
+            throw ValidationError("--event-stream can't be combined with --srt, --vtt or --json.")
+        }
         if translate != nil, engine != .whisper {
             throw ValidationError("--translate requires --engine whisper.")
+        }
+        if correct, engine != .whisper {
+            throw ValidationError("--correct requires --engine whisper.")
+        }
+        // The check that keeps corrections honest compares readings in hiragana, so it only works for Japanese
+        if correct, locale.language.languageCode != .japanese {
+            throw ValidationError("--correct only supports Japanese (-l ja-JP) for now.")
+        }
+        if translator != .apple, translate == nil {
+            throw ValidationError("--translator requires --translate.")
         }
         if reading, engine != .whisper {
             throw ValidationError("--reading requires --engine whisper.")
         }
+        if !noFilter.isEmpty, engine != .whisper {
+            throw ValidationError("--no-filter requires --engine whisper.")
+        }
         if inputSpeed <= 0 {
             throw ValidationError("--input-speed must be greater than 0.")
+        }
+        // Before anything is set up, so a mistyped path isn't reported as some other problem
+        if let input, !FileManager.default.fileExists(atPath: input) {
+            throw ListenError.unreadableInput(input, reason: "No such file.")
         }
     }
 
     @MainActor mutating func run() async throws {
-        var contextualStrings: [String] = []
+        let sink = makeCaptionSink(format: outputFormat, eventStream: eventStream, locale: locale)
+        try await capture(into: sink, control: .commandLine)
+    }
+
+    /// Captures and transcribes until the audio ends or `control` stops it, sending the captions to `sink`.
+    @MainActor func capture(into sink: CaptionSink, control: CaptureControl) async throws {
+        var terms = Vocabulary()
         if let vocabulary {
             let contents: String
             do {
@@ -113,14 +169,12 @@ struct Listen: AsyncParsableCommand {
             } catch {
                 throw ListenError.unreadableVocabulary(vocabulary)
             }
-            contextualStrings = contents
-                .split(whereSeparator: \.isNewline)
-                .map { $0.trimmingCharacters(in: .whitespaces) }
-                .filter { !$0.isEmpty && !$0.hasPrefix("#") }
+            terms = Vocabulary(parsing: contents)
         }
+        let contextualStrings = terms.terms
 
         if engine == .whisper {
-            try await runWhisper(vocabulary: contextualStrings)
+            try await runWhisper(vocabulary: terms, sink: sink, control: control)
             return
         }
 
@@ -166,35 +220,31 @@ struct Listen: AsyncParsableCommand {
             try? await analyzer.finalizeAndFinishThroughEndOfInput()
         }
         try await source.start(onEnd: shutdown)
+        // Stop capturing however this ends, a thrown error included (nothing on a normal end, which has stopped already)
+        defer { Task { await shutdown() } }
 
         // Start the analyzer with streaming input
         try await analyzer.start(inputSequence: inputSequence)
 
-        onInterrupt(shutdown)
+        control.started(shutdown)
+        sink.handle(.listening)
 
         // Stream results as they arrive
-        let format = outputFormat
-        let sentenceMaxLength = maxLength
-        if format == .txt {
-            var line = LiveLine()
+        if outputFormat == .txt {
+            var line = LineBuilder()
             for try await result in transcriber.results {
                 let text = String(result.text.characters)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !text.isEmpty else { continue }
-                line.show(text, isFinal: result.isFinal)
+                sink.handle(result.isFinal ? line.appendFinal(text, endsLine: true) : line.showTentative(text))
             }
-            print()
         } else {
-            if let header = format.header(locale: locale) {
-                print(header)
-            }
             let includeWords = wordTimestamps
-            var segmentIndex = 0
             for try await result in transcriber.results {
                 guard result.isFinal else { continue }
                 for chunk in result.text.splitAtTimeGaps(threshold: 1.5) {
                     let allWords = includeWords ? chunk.wordTimestamps() : nil
-                    for sentence in chunk.sentences(maxLength: sentenceMaxLength) {
+                    for sentence in chunk.sentences(maxLength: maxLength) {
                         guard let timeRange = sentence.audioTimeRange else { continue }
                         let text = String(sentence.characters).trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !text.isEmpty else { continue }
@@ -202,21 +252,33 @@ struct Listen: AsyncParsableCommand {
                             $0.timeRange.start.seconds >= timeRange.start.seconds
                                 && $0.timeRange.end.seconds <= timeRange.end.seconds
                         }
-                        if segmentIndex > 0, let sep = format.segmentSeparator {
-                            print(sep, terminator: "")
-                        }
-                        segmentIndex += 1
-                        print(format.formatSegment(index: segmentIndex, timeRange: timeRange, text: text, words: words), terminator: "")
-                        fflush(stdout)
+                        sink.handle(.cue(Cue(timeRange: timeRange, text: text, words: words?.map { Cue.Word(text: $0.text, timeRange: $0.timeRange) })))
                     }
                 }
             }
-            if segmentIndex > 0 { print() }
-            if let footer = format.footer {
-                print(footer)
-            }
         }
+        sink.handle(.finished)
     }
+}
+
+// MARK: - CaptureControl
+
+/// How a capture is driven from outside: what stops it, where its notices go, and the environment its
+/// LLM settings come from. The command line stops on Ctrl+C and writes notices to stderr; `yap web`
+/// stops when the page asks and shows the notices on the page.
+struct CaptureControl {
+    /// Called once audio capture has started, with the function that stops it. The captions for the
+    /// audio already captured are still finished after that.
+    var started: @MainActor (@escaping @Sendable () async -> Void) -> Void
+    /// Something worth knowing that isn't a caption, such as a feature falling back or going missing.
+    var notify: @Sendable (String) -> Void
+    var environment: [String: String] = ProcessInfo.processInfo.environment
+
+    static let standardError: @Sendable (String) -> Void = { message in
+        FileHandle.standardError.write(Data("\(message)\n".utf8))
+    }
+
+    @MainActor static let commandLine = CaptureControl(started: onInterrupt, notify: standardError)
 }
 
 // MARK: - Shared live capture helpers
@@ -343,119 +405,16 @@ func onInterrupt(_ shutdown: @escaping @Sendable () async -> Void) {
     }
 }
 
-/// Prints live text output. A line holds final text followed by dimmed tentative text, redrawn in
-/// place as either changes. Final text can be added to a line without ending it, so the tentative
-/// text continues right after it on the same line. When stdout is not a terminal, only final text
-/// is printed, one line at a time.
-struct LiveLine {
-    private let redraw = isatty(STDOUT_FILENO) != 0
-    /// Terminal rows the current line occupies.
-    private var rows = 0
-    /// Final text on the current line, which hasn't ended yet.
-    private var open = ""
-    private var tentative = ""
-    /// ANSI color code for final text, or nil for the terminal's default color.
-    var finalColor: Int?
-
-    /// Number of final characters on the current line.
-    var openLength: Int { open.count }
-
-    mutating func show(_ text: String, isFinal: Bool) {
-        if isFinal {
-            appendFinal(text, endsLine: true)
-        } else {
-            tentative = text
-            draw(endingLine: false)
-        }
-    }
-
-    /// Adds final text to the current line, ending the line if `endsLine`. Returns the ended line's text.
-    @discardableResult
-    mutating func appendFinal(_ text: String, endsLine: Bool) -> String? {
-        // Japanese needs no space between the pieces of a line, but English words do
-        if let last = open.last, let first = text.first, last.isASCII, first.isASCII,
-           last.isLetter || last.isNumber || last.isPunctuation, first.isLetter || first.isNumber {
-            open += " "
-        }
-        open += text
-        guard endsLine else {
-            draw(endingLine: false)
-            return nil
-        }
-        let ended = open
-        tentative = ""
-        draw(endingLine: true)
-        return ended
-    }
-
-    /// Removes the tentative text, keeping the line's final text.
-    mutating func clear() {
-        guard !tentative.isEmpty else { return }
-        tentative = ""
-        draw(endingLine: false)
-    }
-
-    /// Ends the current line if it has final text. Returns the ended line's text.
-    @discardableResult
-    mutating func endLine() -> String? {
-        guard !open.isEmpty else { return nil }
-        let ended = open
-        tentative = ""
-        draw(endingLine: true)
-        return ended
-    }
-
-    /// Prints a note line (such as a translation) under the last ended line, in `color` (an ANSI color
-    /// code, or nil for the terminal's default color). The current line, if any, is drawn again below it.
-    mutating func printNote(_ note: String, color: Int? = nil) {
-        defer { fflush(stdout) }
-        guard redraw else {
-            print(note)
-            return
-        }
-        if rows > 1 { print("\u{1B}[\(rows - 1)A", terminator: "") }
-        print("\r\u{1B}[J\(Self.colored(note, color))")
-        rows = 0
-        draw(endingLine: false)
-    }
-
-    private mutating func draw(endingLine: Bool) {
-        defer { fflush(stdout) }
-        guard redraw else {
-            if endingLine {
-                print(open)
-                open = ""
-            }
-            return
-        }
-        // Erase the line, which may have wrapped over several rows: move up to its first row,
-        // return to column 0, and clear to the end of the screen. Then draw it again.
-        if rows > 1 { print("\u{1B}[\(rows - 1)A", terminator: "") }
-        print("\r\u{1B}[J\(Self.colored(open, finalColor))", terminator: "")
-        if !tentative.isEmpty {
-            print("\u{1B}[2m\(tentative)\u{1B}[0m", terminator: "")
-        }
-        if endingLine {
-            print()
-            open = ""
-            rows = 0
-        } else {
-            rows = open.isEmpty && tentative.isEmpty ? 0 : terminalRows(for: open + tentative)
-        }
-    }
-
-    private static func colored(_ text: String, _ color: Int?) -> String {
-        guard let color, !text.isEmpty else { return text }
-        return "\u{1B}[\(color)m\(text)\u{1B}[0m"
-    }
-}
-
 /// Number of terminal rows `text` occupies once wrapped, counting East Asian wide characters as two columns.
 func terminalRows(for text: String) -> Int {
     var size = winsize()
     let columns = ioctl(STDOUT_FILENO, TIOCGWINSZ, &size) == 0 && size.ws_col > 0 ? Int(size.ws_col) : 80
-    let width = text.unicodeScalars.reduce(0) { $0 + displayWidth(of: $1) }
-    return max(1, (width + columns - 1) / columns)
+    return max(1, (displayWidth(of: text) + columns - 1) / columns)
+}
+
+/// Terminal columns `text` takes, counting East Asian wide characters as two.
+func displayWidth(of text: String) -> Int {
+    text.unicodeScalars.reduce(0) { $0 + displayWidth(of: $1) }
 }
 
 func displayWidth(of scalar: Unicode.Scalar) -> Int {
@@ -580,6 +539,8 @@ enum ListenError: Swift.Error, LocalizedError {
     case noCompatibleAudioFormat
     case unreadableVocabulary(String)
     case unreadableInput(String, reason: String)
+    /// No `--whisper-model` of that name; `available` lists the repository's models when known.
+    case unknownWhisperModel(String, repo: String, available: [String])
 
     // MARK: Internal
 
@@ -593,6 +554,10 @@ enum ListenError: Swift.Error, LocalizedError {
             "Could not read vocabulary file at \(path)."
         case let .unreadableInput(path, reason):
             "Could not read \(path). \(reason)"
+        case let .unknownWhisperModel(model, repo, available):
+            "No Whisper model \"\(model)\" in \(repo)."
+                + (available.isEmpty ? "" : " Models there: \(available.joined(separator: ", ")).")
+                + " Shortcuts: \(WhisperModelStore.shortcuts.keys.sorted().joined(separator: ", "))."
         }
     }
 }

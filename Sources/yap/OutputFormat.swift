@@ -81,10 +81,13 @@ enum OutputFormat: String, EnumerableFlag {
         speaker: String? = nil,
         words: [(text: String, timeRange: CMTimeRange)]? = nil,
         reading: String? = nil,
+        ruby: [[String]]? = nil,
         translation: String? = nil
     ) -> String {
-        // A reading and a translation each go on their own line below the text in subtitle formats
-        let noteLines = [reading, translation].compactMap { $0.map { "\n\($0)" } }.joined()
+        // A reading and a translation each go on their own line below the text in subtitle formats.
+        // WebVTT puts the reading above the kanji instead, as ruby, so a cue keeps to two lines (BUG.md R7).
+        let vttRuby = self == .vtt && reading != nil ? ruby.map(Self.vttRuby) : nil
+        let noteLines = [vttRuby == nil ? reading : nil, translation].compactMap { $0.map { "\n\($0)" } }.joined()
         switch self {
         case .txt:
             return text + noteLines
@@ -92,7 +95,8 @@ enum OutputFormat: String, EnumerableFlag {
             let content = speaker.map { "\($0): \(text)" } ?? text
             return "\(index)\n\(Self.srtTime(timeRange.start.seconds)) --> \(Self.srtTime(timeRange.end.seconds))\n\(content)\(noteLines)"
         case .vtt:
-            let content = speaker.map { "<v \($0)>\(text)" } ?? text
+            let line = vttRuby ?? text
+            let content = speaker.map { "<v \($0)>\(line)" } ?? line
             return "\(index)\n\(Self.vttTime(timeRange.start.seconds)) --> \(Self.vttTime(timeRange.end.seconds))\n\(content)\(noteLines)"
         case .json:
             var dict: [String: Any] = [
@@ -150,6 +154,17 @@ enum OutputFormat: String, EnumerableFlag {
                 )
             }
         return formatSegments(segments, locale: locale)
+    }
+
+    /// `ruby` (runs of text, each with its reading if it has kanji) as WebVTT cue text.
+    static func vttRuby(_ ruby: [[String]]) -> String {
+        func escaped(_ text: String) -> String {
+            text.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;")
+                .replacingOccurrences(of: ">", with: "&gt;")
+        }
+        return ruby.map { run in
+            run.count == 2 ? "<ruby>\(escaped(run[0]))<rt>\(escaped(run[1]))</rt></ruby>" : escaped(run[0])
+        }.joined()
     }
 
     func formatSegments(

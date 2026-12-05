@@ -10,6 +10,10 @@ jobs:
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v3
+      - name: Check the version
+        run: |
+          grep -q 'static let version = "${{ github.ref_name }}"' Sources/yap/Yap.swift || {
+            echo "::error::Yap.version in Sources/yap/Yap.swift isn't ${{ github.ref_name }}"; exit 1; }
       - name: Build
         run: swift build -c release --arch arm64 --arch x86_64 --product yap
       - name: Compress

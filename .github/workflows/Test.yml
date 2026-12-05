@@ -1,0 +1,44 @@
+name: Test
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    # A pull request from this repository is already tested by its push
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          sw_vers
+          swift --version
+          echo "Japanese voices:"; say -v '?' | grep ja_JP || echo "none"
+      - uses: actions/cache@v4
+        with:
+          path: .build
+          key: spm-${{ runner.os }}-${{ hashFiles('Package.resolved') }}
+          restore-keys: spm-${{ runner.os }}-
+      - name: Build
+        # A CI build once ran for over 30 minutes, with Swift 6.3 printing one error again and again.
+        # After 10 minutes, show what each compiler process is compiling, and where it is, then fail.
+        run: |
+          swift build --build-tests -Xswiftc -Xfrontend -Xswiftc -solver-expression-time-threshold=60 &
+          build=$!
+          for _ in $(seq 120); do
+            kill -0 $build 2>/dev/null || { wait $build; exit $?; }
+            sleep 5
+          done
+          echo "::error::The build is still running after 10 minutes"
+          for pid in $(pgrep -x swift-frontend); do
+            echo "=== swift-frontend $pid"
+            ps -o args= -p $pid | tr ' ' '\n' | grep -A1 -E '^-primary-file$' | grep '\.swift$' || true
+            sample $pid 3 -mayDie 2>/dev/null | grep -E 'swift::|llvm::' | head -40 || true
+          done
+          kill $build
+          exit 1
+      - name: Test
+        run: swift test --skip-build

@@ -1,3 +1,4 @@
+import ArgumentParser
 @preconcurrency import AVFoundation
 import CoreMedia
 import NaturalLanguage
@@ -8,6 +9,12 @@ import Speech
 // MARK: - Whisper engine for Listen
 
 extension Listen {
+    /// Reports that the translator couldn't be set up, naming what goes missing.
+    func reportTranslatorFailure(_ error: Error, to notify: (String) -> Void) {
+        let without = [translate != nil ? "translation" : nil, correct ? "correction" : nil].compactMap(\.self).joined(separator: " or ")
+        notify("\(error.localizedDescription) Continuing without \(without).")
+    }
+
     /// Live system-audio transcription with WhisperKit.
     ///
     /// Audio is collected into a pending utterance, which Whisper transcribes once speech pauses (or,
@@ -15,7 +22,9 @@ extension Listen {
     /// words as they're heard, and in every output format it supplies the text for lines Whisper loses.
     /// Without Apple's transcriber, live text output falls back to re-transcribing the pending audio
     /// to show Whisper's own tentative text.
-    @MainActor func runWhisper(vocabulary: [String]) async throws {
+    @MainActor func runWhisper(vocabulary terms: Vocabulary, sink: CaptionSink, control: CaptureControl) async throws {
+        let vocabulary = terms.terms
+        let checks = WhisperFilter.Check.enabled(disabling: noFilter)
         guard let targetFormat = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
             sampleRate: Double(WhisperKit.sampleRate),
@@ -25,8 +34,6 @@ extension Listen {
             throw ListenError.noCompatibleAudioFormat
         }
         let sampleRate = Double(WhisperKit.sampleRate)
-        let format = outputFormat
-        let live = format == .txt && isatty(STDOUT_FILENO) != 0
 
         // Start capturing first, so speech during the (possibly long) model load is buffered, not lost
         let audio = PendingAudio()
@@ -40,19 +47,36 @@ extension Listen {
             audio.finish()
         }
         try await source.start(onEnd: shutdown)
-        onInterrupt(shutdown)
+        control.started(shutdown)
+        let timing = DebugTiming.isEnabled ? DebugTiming(sampleRate: sampleRate, speed: input == nil ? 1 : inputSpeed) : nil
 
-        let output = CaptionOutput(format: format, live: live, maxLength: maxLength)
-        if let translate {
-            do {
-                output.translator = try await CaptionTranslator.make(from: locale, to: translate)
-            } catch {
-                FileHandle.standardError.write(Data("\(error.localizedDescription) Continuing without translation.\n".utf8))
+        let output = CaptionAssembler(layout: outputFormat == .txt ? .lines : .cues(maxLength: maxLength), sink: sink)
+        let live = outputFormat == .txt && sink.wantsLiveText
+        // Set up the translator while the Whisper model loads, rather than before it: done first, it
+        // delayed the first line by 1–3 s. The LLM's test request doesn't hold anything up at all.
+        var translatorSetup: Task<CaptionTranslator?, Never>?
+        if translate != nil || correct {
+            let (locale, translate, translator, correct, reading) = (locale, translate, translator, correct, reading)
+            translatorSetup = Task {
+                do {
+                    return try await CaptionTranslator.make(
+                        from: locale, to: translate, backend: translator, corrects: correct, readings: reading, vocabulary: terms,
+                        environment: control.environment, notify: control.notify
+                    )
+                } catch {
+                    reportTranslatorFailure(error, to: control.notify)
+                    return nil
+                }
             }
         }
 
         // Apple's transcriber is small and quick to start, so it comes before the Whisper model
         var preview: ApplePreview?
+        // Stop capturing however this ends, a thrown error included (nothing on a normal end, which has stopped already)
+        defer {
+            preview?.stop()
+            Task { await shutdown() }
+        }
         if self.preview {
             do {
                 let started = try await ApplePreview.start(
@@ -68,34 +92,53 @@ extension Listen {
                 }
                 preview = started
             } catch {
-                FileHandle.standardError.write(Data("Apple transcriber unavailable (\(error.localizedDescription)); using Whisper output only.\n".utf8))
+                control.notify("Apple transcriber unavailable (\(error.localizedDescription)); using Whisper output only.")
             }
         }
         output.preview = preview
         output.showsReading = reading
+        output.pins = terms.readings
 
         let activity: SpeechActivity
         if vad == .silero {
             do {
                 activity = try await SileroModelStore.load()
             } catch {
-                FileHandle.standardError.write(Data("Silero voice detection unavailable (\(error.localizedDescription)); using loudness instead.\n".utf8))
+                control.notify("Silero voice detection unavailable (\(error.localizedDescription)); using loudness instead.")
                 activity = EnergyActivity()
             }
         } else {
             activity = EnergyActivity()
         }
 
-        nonisolated(unsafe) let whisper = try await WhisperModelStore.load(model: whisperModel, repo: whisperRepo)
+        nonisolated(unsafe) let whisper = try await WhisperModelStore.loaded(model: whisperModel, repo: whisperRepo)
+        control.notify("Whisper model: \(WhisperModelStore.describe(model: whisperModel, repo: whisperRepo))")
+        if let translatorSetup, let made = await translatorSetup.value {
+            output.translator = made
+            Task {
+                do {
+                    try await made.verify()
+                } catch {
+                    reportTranslatorFailure(error, to: control.notify)
+                    if output.translator === made { output.translator = nil }
+                }
+            }
+        }
         var options = DecodingOptions(
             task: .transcribe,
             language: locale.language.languageCode?.identifier,
             temperature: 0,
-            temperatureFallbackCount: 3,
+            // A fallback decodes the audio again; more than one rarely helps and made the slowest
+            // lines take 3–4 s (measured on four drama clips: the same CER with 1 as with 3)
+            temperatureFallbackCount: 1,
             usePrefillPrompt: true,
             detectLanguage: locale.language.languageCode == nil,
             skipSpecialTokens: true,
-            withoutTimestamps: false
+            withoutTimestamps: false,
+            // WhisperKit skips the last second of the audio (1 s by default) to avoid hallucinating at
+            // the end of long recordings, so an utterance of a second or less was never decoded at all.
+            // Each utterance here ends at a detected pause, so there's no ragged end to protect.
+            windowClipTime: 0.2
         )
         // Whisper conditions on the prompt as preceding text: the vocabulary biases spelling toward its
         // terms, and the previous line gives short utterances the context they lack on their own
@@ -109,51 +152,138 @@ extension Listen {
                     .suffix(limit)
             )
         }
-        let vocabularyTokens = tokens(vocabulary.joined(separator: "、"), limit: 160)
+        // Every prompt token is one more decoder step on every decode, so the list is capped. Whole
+        // terms are kept from the top of the file, so a long file loses its last terms, not its first.
+        var vocabularyTokens: [Int] = []
+        var keptTerms = 0
+        for count in stride(from: vocabulary.count, through: 1, by: -1) {
+            let candidate = tokens(vocabulary.prefix(count).joined(separator: "、"), limit: .max)
+            if candidate.count <= 160 {
+                vocabularyTokens = candidate
+                keptTerms = count
+                break
+            }
+        }
+        if keptTerms < vocabulary.count {
+            control.notify(
+                "--vocabulary: using the first \(keptTerms) of \(vocabulary.count) terms; the rest don't fit in Whisper's 160-token prompt."
+            )
+        }
         var previousLine = ""
 
-        if let header = format.header(locale: locale) {
-            print(header)
-        }
+        output.start()
 
-        func transcribe(_ samples: [Float]) async throws -> [TranscriptionSegment] {
+        /// What the last decode's own filtering removed. Reported only when the decode is used for a
+        /// line, so the filter log leaves out tentative and discarded speculative decodes.
+        var decodeNotes: [String] = []
+
+        func transcribe(_ samples: [Float], withPreviousLine: Bool = true) async throws -> [TranscriptionSegment] {
+            decodeNotes = []
             // Only the end of the previous line matters as context, and each prompt token costs decode time
-            let prompt = vocabularyTokens + tokens(previousLine, limit: 16)
+            let prompt = vocabularyTokens + (withPreviousLine ? tokens(previousLine, limit: 16) : [])
             options.promptTokens = prompt.isEmpty ? nil : prompt
+            timing?.decodeBegan()
             let results = try await whisper.transcribe(audioArray: samples, decodeOptions: options)
+            timing?.decodeEnded(temperatures: results.flatMap(\.segments).map(\.temperature))
+            if results.flatMap(\.segments).isEmpty {
+                decodeNotes.append(String(format: "Whisper heard no words in %.1f s of speech", Double(samples.count) / sampleRate))
+            }
             return results
                 .flatMap(\.segments)
                 .map { segment in
                     // A character split across tokens can decode as U+FFFD
                     var segment = segment
                     segment.text = segment.text.replacingOccurrences(of: "\u{FFFD}", with: "")
+                    // WhisperKit gives every segment the confidence and compression ratio of the whole
+                    // decode, so one unclear stretch got every line of a long utterance dropped. Judge
+                    // each segment on its own tokens instead.
+                    let logProbs = segment.tokenLogProbs.flatMap(\.values)
+                    if !logProbs.isEmpty {
+                        segment.avgLogprob = logProbs.reduce(0, +) / Float(logProbs.count)
+                    }
+                    if let tokenizer {
+                        let textTokens = segment.tokens.filter { $0 < tokenizer.specialTokens.specialTokenBegin }
+                        if !textTokens.isEmpty {
+                            segment.compressionRatio = TextUtilities.compressionRatio(of: textTokens)
+                        }
+                    }
                     return segment
                 }
-                .filter { !WhisperFilter.isLikelyHallucination($0) }
+                .filter {
+                    // A line without letters is never shown; the rest only with the check on
+                    let empty = WhisperFilter.letters($0.text).isEmpty
+                    guard empty || (checks.contains(.hallucination) && WhisperFilter.isLikelyHallucination($0)) else { return true }
+                    decodeNotes.append(DebugFilters.dropNote($0.text, reason: "hallucination or filler"))
+                    return false
+                }
         }
 
         var recentFinals: [String] = []
-        func emitFinal(_ segment: TranscriptionSegment, offset: Int) {
+        /// `audio` is what was transcribed, from `offset`.
+        func emitFinal(_ segment: TranscriptionSegment, offset: Int, audio: [Float]) async throws {
+            let length = audio.count
             let text = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            // A line nearly identical to a recent one is Whisper looping or re-reading the same audio
-            guard !text.isEmpty, !WhisperFilter.isUnreliable(segment, vocabulary: vocabulary),
-                  !recentFinals.contains(where: { WhisperFilter.isNearDuplicate(text, $0) }) else { return }
+            guard !text.isEmpty else { return }
+            let base = Double(offset) / sampleRate
+            // For a short utterance Whisper can place the end well past the audio it was given (its
+            // window is padded to 30 s), overlapping the next line
+            let end = base + min(Double(segment.end), Double(length) / sampleRate)
+            let start = min(base + Double(segment.start), end)
+            let unreliability = WhisperFilter.unreliability(of: segment, vocabulary: vocabulary, checks: checks)
+            DebugSettle.segment(text, start: start, end: end, avgLogprob: segment.avgLogprob,
+                                compressionRatio: segment.compressionRatio, dropped: unreliability)
+            if let reason = unreliability {
+                DebugFilters.dropped(text, reason: reason)
+                return
+            }
+            // A line nearly identical to a recent one may be Whisper looping: prompted with the previous
+            // line, it can hear that line again in new audio (over music, say). Or the speaker said it
+            // again. Decode the line's audio once more without the previous line: a real repeat is
+            // heard again, a loop isn't.
+            if checks.contains(.duplicate), let recent = recentFinals.first(where: { WhisperFilter.isNearDuplicate(text, $0) }) {
+                let margin = Int(sampleRate * 0.2)
+                let from = max(0, Int(Double(segment.start) * sampleRate) - margin)
+                let to = min(length, Int(Double(segment.end) * sampleRate) + margin)
+                let notes = decodeNotes
+                let again = from < to ? try await transcribe(Array(audio[from..<to]), withPreviousLine: false) : []
+                decodeNotes = notes
+                let heardAgain = again.map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }.joined()
+                guard WhisperFilter.isNearDuplicate(heardAgain, recent) else {
+                    DebugFilters.dropped(text, reason: "near-duplicate of 「\(recent)」, heard as 「\(heardAgain)」 without it as the prompt")
+                    return
+                }
+                DebugFilters.keptRepeat(text, heardAgain: heardAgain)
+            }
             recentFinals = Array((recentFinals + [text]).suffix(3))
             previousLine = text
-            let base = Double(offset) / sampleRate
-            output.add(text, start: base + Double(segment.start), end: base + Double(segment.end))
+            output.add(text, start: start, end: end)
         }
 
-        // Transcribe each utterance once, unless Whisper's own tentative text is the only live feedback
-        let oncePerUtterance = preview != nil || !live
+        // Each utterance is transcribed once, at its pause, whatever the output. Without Apple's
+        // transcriber, live text shows Whisper's own tentative text: the pending audio decoded again,
+        // at most once a second (BUG.md C6: re-decoding it every 0.3 s cost +78% CPU).
+        let showsWhisperTentative = preview == nil && live
+        var lastTentativeDecode = ContinuousClock.now - .seconds(1)
+        func tentativeText(_ segments: [TranscriptionSegment]) -> String {
+            segments.map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }.joined()
+        }
         var analyzedUpTo = 0
         /// End of the last speech that was finalized, to tell when the speaker has gone quiet.
         var lastSpeechEnd = 0
         var lastDecodedEnd = 0
         let padding = Int(sampleRate * 0.2)
+        var previewFlushed = false
+        /// A transcription of the utterance ending at `speechEnd`, made before its pause was confirmed.
+        var speculative: (speechEnd: Int, length: Int, segments: [TranscriptionSegment], notes: [String])?
 
         while true {
             let (samples, offset, finished) = audio.snapshot()
+            if finished, !previewFlushed {
+                // Apple's transcriber holds back its text for the last words until its input ends;
+                // get it before the final commit, which may need it as the fallback
+                await preview?.flush()
+                previewFlushed = true
+            }
             let end = offset + samples.count
             if end > analyzedUpTo {
                 activity.add(samples[max(0, analyzedUpTo - offset)...])
@@ -198,8 +328,21 @@ extension Listen {
             }
             if let pause = acceptedPause.map({ ($0.lowerBound - offset)..<($0.upperBound - offset) }) {
                 let utterance = Array(samples[..<min(samples.count, pause.lowerBound + padding)])
-                for segment in try await transcribe(utterance) {
-                    emitFinal(segment, offset: offset)
+                let segments: [TranscriptionSegment]
+                if let speculative, speculative.speechEnd == offset + pause.lowerBound, speculative.length == utterance.count {
+                    segments = speculative.segments
+                    DebugFilters.report(speculative.notes)
+                    timing?.speculationUsed()
+                } else {
+                    if speculative != nil { timing?.speculationWasted() }
+                    segments = try await transcribe(utterance)
+                    DebugFilters.report(decodeNotes)
+                }
+                speculative = nil
+                // Whisper's tentative text for this audio goes before its final lines are shown
+                output.whisperTentative = ""
+                for segment in segments {
+                    try await emitFinal(segment, offset: offset, audio: utterance)
                 }
                 audio.drop(upTo: offset + pause.upperBound - padding)
                 lastSpeechEnd = offset + pause.lowerBound
@@ -207,304 +350,77 @@ extension Listen {
                     upTo: Double(offset + pause.upperBound - padding) / sampleRate,
                     endsLine: pause.count >= Int(sampleRate * 0.8)
                 )
+                timing?.lineWritten(speechEnd: offset + pause.lowerBound, audioLength: utterance.count, reason: "pause")
                 lastDecodedEnd = 0
+                continue
+            }
+
+            // The speaker may have stopped: transcribe now, while the pause is confirmed, and use the
+            // result if it is. If speech resumes instead, the result is thrown away.
+            if !finished, let silence = activity.trailingSilence(in: offset..<end),
+               end - silence >= Int(sampleRate * 0.2), speculative?.speechEnd != silence {
+                if speculative != nil { timing?.speculationWasted() }
+                let utterance = Array(samples[..<min(samples.count, silence - offset + padding)])
+                let segments = try await transcribe(utterance)
+                speculative = (silence, utterance.count, segments, decodeNotes)
+                if showsWhisperTentative {
+                    output.whisperTentative = tentativeText(segments)
+                    output.render()
+                }
+                // Check again soon: the pause may be confirmed by now
+                lastDecodedEnd = end - Int(sampleRate * 0.2)
                 continue
             }
 
             let duration = Double(samples.count) / sampleRate
-            if oncePerUtterance, !finished {
+            if !finished {
                 // Without a pause (e.g. over loud music), split long speech at its quietest moment,
                 // well inside Whisper's 30 s window
                 lastDecodedEnd = end - Int(sampleRate * 0.2)
-                guard duration >= 10 else { continue }
+                guard duration >= 10 else {
+                    if showsWhisperTentative, ContinuousClock.now - lastTentativeDecode >= .seconds(1) {
+                        let notes = decodeNotes
+                        output.whisperTentative = tentativeText(try await transcribe(samples))
+                        decodeNotes = notes
+                        lastTentativeDecode = .now
+                        output.render()
+                    }
+                    continue
+                }
                 let split = activity.quietestPoint(
                     in: (offset + Int(sampleRate * 4))..<min(end - Int(sampleRate * 1), offset + Int(sampleRate * 25))
                 ) - offset
-                for segment in try await transcribe(Array(samples[..<split])) {
-                    emitFinal(segment, offset: offset)
+                let chunk = Array(samples[..<split])
+                let segments = try await transcribe(chunk)
+                DebugFilters.report(decodeNotes)
+                output.whisperTentative = ""
+                for segment in segments {
+                    try await emitFinal(segment, offset: offset, audio: chunk)
                 }
                 audio.drop(upTo: offset + split)
                 lastSpeechEnd = offset + split
                 await output.commit(upTo: Double(offset + split) / sampleRate, endsLine: false)
+                timing?.lineWritten(speechEnd: offset + split, audioLength: split, reason: "split")
                 lastDecodedEnd = 0
                 continue
             }
 
+            // The audio has ended: what's left is the last utterance
             let segments = try await transcribe(samples)
-            // Without a pause, settle everything only at the end or before Whisper's 30 s window fills up;
-            // otherwise earlier segments are settled once Whisper starts a new one.
-            let settled = finished || duration >= 25
-            let finalCount = settled ? segments.count : max(0, segments.count - 1)
-
-            for segment in segments.prefix(finalCount) {
-                emitFinal(segment, offset: offset)
+            DebugFilters.report(decodeNotes)
+            output.whisperTentative = ""
+            for segment in segments {
+                try await emitFinal(segment, offset: offset, audio: samples)
             }
-
-            if settled {
-                audio.drop(upTo: end)
-                output.whisperTentative = ""
-                lastSpeechEnd = end
-                await output.commit(upTo: Double(end) / sampleRate, endsLine: finished)
-            } else {
-                output.whisperTentative = segments.dropFirst(finalCount)
-                    .map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
-                    .joined()
-                if finalCount > 0 {
-                    let committedEnd = min(offset + Int(Double(segments[finalCount - 1].end) * sampleRate), end)
-                    audio.drop(upTo: committedEnd)
-                    lastSpeechEnd = committedEnd
-                    await output.commit(upTo: Double(committedEnd) / sampleRate, endsLine: false)
-                } else {
-                    output.render()
-                }
-            }
-
-            if finished { break }
+            audio.drop(upTo: end)
+            lastSpeechEnd = end
+            await output.commit(upTo: Double(end) / sampleRate, endsLine: true)
+            break
         }
 
         preview?.stop()
         await output.finish()
-    }
-}
-
-// MARK: - CaptionOutput
-
-/// Output for the Whisper engine. Final lines come from Whisper, or from Apple's transcriber when
-/// Whisper lost most of a stretch of audio. On a terminal, the words after the last final line are
-/// shown as dimmed tentative text (from Apple's transcriber when available, else from Whisper).
-@MainActor
-final class CaptionOutput {
-    var preview: ApplePreview?
-    /// With a translation, the original text is shown in cyan and the translation in the default color.
-    var translator: CaptionTranslator? {
-        didSet { line.finalColor = translator == nil ? nil : 36 }
-    }
-    var showsReading = false
-    var whisperTentative = ""
-
-    private let format: OutputFormat
-    private let live: Bool
-    private let maxLength: Int
-    private var line = LiveLine()
-    private var segmentIndex = 0
-    /// Audio before this time (in seconds) already has final text.
-    private var committedTime = 0.0
-    /// Whisper's final lines for the audio since the last commit.
-    private var pending: [(text: String, start: Double, end: Double)] = []
-
-    init(format: OutputFormat, live: Bool, maxLength: Int) {
-        self.format = format
-        self.live = live
-        self.maxLength = maxLength
-    }
-
-    func add(_ text: String, start: Double, end: Double) {
-        pending.append((text, start, end))
-    }
-
-    /// Marks audio up to `time` as final and writes its lines, hiding the preview words they replaced.
-    /// If Whisper dropped most of what Apple's transcriber heard (e.g. it hallucinated and was filtered),
-    /// Apple's text is written instead.
-    ///
-    /// In text output, the final text stays on the current line, with the preview's words continuing
-    /// after it, until a sentence ends: at sentence-ending punctuation, when `endsLine` (the speaker
-    /// paused for a while), or when the line grows long.
-    ///
-    /// With a translator, each line is translated once it's complete: in text output when the line
-    /// ends, so whole sentences are translated rather than halves.
-    func commit(upTo time: Double, endsLine: Bool) async {
-        let commitEnd = max(committedTime, time)
-        var lines = pending
-        if let fallback = preview?.settle(pending.map(\.text).joined(), from: committedTime, to: commitEnd) {
-            lines = [(fallback, committedTime, commitEnd)]
-        }
-        pending = []
-        committedTime = commitEnd
-        for (index, line) in lines.enumerated() {
-            await write(line.text, start: line.start, end: line.end, endsLine: endsLine && index == lines.count - 1)
-        }
-        if endsLine, lines.isEmpty, let ended = line.endLine() {
-            await printNotes(for: ended)
-        }
-        render()
-    }
-
-    /// The reading of `text`, if it's shown and differs from the text.
-    private func reading(of text: String) -> String? {
-        guard showsReading, JapaneseReading.hasKanji(text) else { return nil }
-        return JapaneseReading.hiragana(text)
-    }
-
-    /// Prints the reading (yellow) and translation (default color) of a line that just ended.
-    private func printNotes(for text: String) async {
-        if let reading = reading(of: text) {
-            line.printNote(reading, color: 33)
-        }
-        guard let translator, let translation = await translator.translate(text), !translation.isEmpty else { return }
-        line.printNote(translation)
-    }
-
-    func render() {
-        guard live else { return }
-        let text = preview?.text(after: committedTime) ?? whisperTentative
-        if text.isEmpty { line.clear() } else { line.show(text, isFinal: false) }
-    }
-
-    func finish() async {
-        if format == .txt {
-            line.clear()
-            if let ended = line.endLine() {
-                await printNotes(for: ended)
-            }
-            print()
-        } else {
-            if segmentIndex > 0 { print() }
-            if let footer = format.footer {
-                print(footer)
-            }
-        }
-    }
-
-    private func write(_ text: String, start: Double, end: Double, endsLine: Bool) async {
-        if format == .txt {
-            let endsSentence = text.last.map { "。！？!?…".contains($0) } ?? false
-            let endsLine = endsLine || endsSentence || line.openLength + text.count > 80
-            if let ended = line.appendFinal(text, endsLine: endsLine) {
-                await printNotes(for: ended)
-            }
-            return
-        }
-        let cues = splitCaption(text, start: start, end: end, maxLength: maxLength)
-        // Translate the whole line, then share the translation out over its cues
-        var translations: [String?] = Array(repeating: nil, count: cues.count)
-        if let translator, let translation = await translator.translate(text) {
-            translations = splitEvenly(translation, into: cues.count)
-        }
-        for (cue, translation) in zip(cues, translations) {
-            let timeRange = CMTimeRange(
-                start: CMTime(seconds: cue.start, preferredTimescale: 1000),
-                end: CMTime(seconds: cue.end, preferredTimescale: 1000)
-            )
-            if segmentIndex > 0, let sep = format.segmentSeparator {
-                print(sep, terminator: "")
-            }
-            segmentIndex += 1
-            print(
-                format.formatSegment(
-                    index: segmentIndex,
-                    timeRange: timeRange,
-                    text: cue.text,
-                    reading: reading(of: cue.text),
-                    translation: translation
-                ),
-                terminator: ""
-            )
-        }
-        fflush(stdout)
-    }
-}
-
-/// Splits `text` into `count` pieces of similar length at word boundaries.
-func splitEvenly(_ text: String, into count: Int) -> [String?] {
-    guard count > 1 else { return [text] }
-    let pieceLength = (text.count + count - 1) / count
-    var pieces: [String?] = splitCaption(text, start: 0, end: 1, maxLength: max(1, pieceLength)).map(\.text)
-    while pieces.count > count {
-        let last = pieces.removeLast() ?? ""
-        let previous = pieces.removeLast() ?? ""
-        let separator = previous.last?.isASCII == true && last.first?.isASCII == true ? " " : ""
-        pieces.append(previous + separator + last)
-    }
-    while pieces.count < count {
-        pieces.append(nil)
-    }
-    return pieces
-}
-
-/// Splits a caption longer than `maxLength` characters into evenly sized pieces at word boundaries
-/// (which `NLTokenizer` finds for Japanese too), and divides its time range in proportion to each
-/// piece's length. Boundaries after punctuation are preferred, then Japanese boundaries between a
-/// particle and the next content word (kana followed by kanji or katakana), as in subtitles.
-func splitCaption(
-    _ text: String,
-    start: Double,
-    end: Double,
-    maxLength: Int
-) -> [(text: String, start: Double, end: Double)] {
-    guard maxLength > 0, text.count > maxLength else { return [(text, start, end)] }
-
-    // Possible cut points, as character offsets: after each word and any punctuation or spaces following it
-    let tokenizer = NLTokenizer(unit: .word)
-    tokenizer.string = text
-    func isHiragana(_ character: Character) -> Bool {
-        character.unicodeScalars.allSatisfy { (0x3041...0x309F).contains($0.value) }
-    }
-    func isContentStart(_ character: Character) -> Bool {
-        character.unicodeScalars.allSatisfy { (0x4E00...0x9FFF).contains($0.value) || (0x30A0...0x30FF).contains($0.value) }
-    }
-    var cuts: [(offset: Int, bonus: Int)] = []
-    tokenizer.enumerateTokens(in: text.startIndex..<text.endIndex) { range, _ in
-        var index = range.upperBound
-        var afterPunctuation = false
-        while index < text.endIndex, text[index].isPunctuation || text[index].isWhitespace {
-            afterPunctuation = afterPunctuation || text[index].isPunctuation
-            index = text.index(after: index)
-        }
-        guard index < text.endIndex, index > text.startIndex else { return true }
-        let betweenWords = isHiragana(text[text.index(before: index)]) && isContentStart(text[index])
-        cuts.append((text.distance(from: text.startIndex, to: index), afterPunctuation ? 4 : betweenWords ? 2 : 0))
-        return true
-    }
-
-    // Cut nearest each evenly spaced target; a boundary after punctuation wins within a few characters
-    func cutOffsets(pieceCount: Int) -> [Int] {
-        var offsets: [Int] = [0]
-        for piece in 1..<pieceCount {
-            let target = text.count * piece / pieceCount
-            let best = cuts
-                .filter { $0.offset > offsets.last! }
-                .min { cost($0, target) < cost($1, target) }
-            if let best { offsets.append(best.offset) }
-        }
-        offsets.append(text.count)
-        return offsets
-    }
-    func fits(_ offsets: [Int]) -> Bool {
-        zip(offsets, offsets.dropFirst()).allSatisfy { $1 - $0 <= maxLength }
-    }
-
-    // Use more pieces until every piece fits; cut within a word only if no word boundary allows it
-    var pieceCount = (text.count + maxLength - 1) / maxLength
-    let mostPieces = pieceCount * 2
-    var offsets = cutOffsets(pieceCount: pieceCount)
-    while !fits(offsets), pieceCount < mostPieces {
-        pieceCount += 1
-        offsets = cutOffsets(pieceCount: pieceCount)
-    }
-    if !fits(offsets) {
-        var fitted = [0]
-        for offset in offsets.dropFirst() {
-            while offset - fitted.last! > maxLength {
-                fitted.append(fitted.last! + maxLength)
-            }
-            fitted.append(offset)
-        }
-        offsets = fitted
-    }
-
-    let characters = Array(text)
-    return zip(offsets, offsets.dropFirst()).compactMap { from, to in
-        let piece = String(characters[from..<to]).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !piece.isEmpty else { return nil }
-        return (
-            piece,
-            start + (end - start) * Double(from) / Double(text.count),
-            start + (end - start) * Double(to) / Double(text.count)
-        )
-    }
-
-    func cost(_ cut: (offset: Int, bonus: Int), _ target: Int) -> Int {
-        abs(cut.offset - target) - cut.bonus
+        timing?.summary()
     }
 }
 
@@ -542,11 +458,7 @@ final class PreviewInput: @unchecked Sendable {
 /// capture, so their timelines line up.
 final class ApplePreview: @unchecked Sendable {
     private let lock = NSLock()
-    private var finals: [AttributedString] = []
-    private var volatile = AttributedString()
-    /// Characters at the start of `volatile` that final Whisper text already replaced.
-    private var volatileConsumed = 0
-    private var volatileStart = 0.0
+    private var text = PreviewText()
     private let format: AVAudioFormat
     private let converter: AVAudioConverter
     private let input: AsyncStream<AnalyzerInput>.Continuation
@@ -632,159 +544,48 @@ final class ApplePreview: @unchecked Sendable {
         }
     }
 
+    /// Ends the input and waits for the transcriber's final results for the audio it was given.
+    func flush() async {
+        input.finish()
+        try? await analyzer.finalizeAndFinishThroughEndOfInput()
+        await resultsTask?.value
+    }
+
     func stop() {
         input.finish()
         resultsTask?.cancel()
     }
 
-    private func update(_ text: AttributedString, isFinal: Bool) {
-        lock.withLock {
-            if isFinal {
-                finals.append(text)
-                volatile = AttributedString()
-                volatileConsumed = 0
-            } else {
-                // A volatile result with a new start time follows a final result and starts fresh
-                let start = text.runs.compactMap(\.audioTimeRange).first?.start.seconds ?? 0
-                if start != volatileStart { volatileConsumed = 0 }
-                volatileStart = start
-                volatile = text
-            }
-        }
+    private func update(_ result: AttributedString, isFinal: Bool) {
+        DebugSettle.apple(result, isFinal: isFinal)
+        lock.withLock { text.update(result, isFinal: isFinal) }
     }
 
     /// Recognized text for audio after `time` seconds.
     func text(after time: Double) -> String {
-        let (finals, volatile, consumed) = lock.withLock { (finals, volatile, volatileConsumed) }
-        let text = finals.map { Self.words(in: $0, after: time) }.joined()
-            + String(volatile.characters).dropFirst(consumed)
-        return String(text.drop { Self.isPunctuation($0) })
+        let text = lock.withLock { self.text }
+        return text.text(after: time)
     }
 
-    /// Hides the preview words for audio between `start` and `end`, which Whisper turned into `whisperText`.
-    /// Returns the preview's own text for that audio when Whisper's text is missing most of it.
-    ///
-    /// Final Apple results have per-character times, so they're cut by time. Volatile results carry a
-    /// single time range for the whole text, so the cut is found by counting characters instead:
-    /// both transcribers write roughly the same number of characters, ignoring punctuation. When
-    /// Whisper's text can't be trusted for that, the cut is estimated from the time range.
-    func settle(_ whisperText: String, from start: Double, to end: Double) -> String? {
+    /// See `PreviewText.settle`.
+    func settle(_ whisperText: String, from start: Double, to end: Double,
+                mayWait: Bool = false) -> (heard: String, fallback: String?, waits: Bool) {
         lock.withLock {
-            func letters(_ text: String) -> Int { text.filter { !Self.isPunctuation($0) }.count }
-
-            // Apple's final results for this audio
-            let finalsText = finals.map {
-                String(Self.words(in: $0, after: start).dropLast(Self.words(in: $0, after: end).count))
-            }.joined()
-            finals.removeAll { Self.words(in: $0, after: end).isEmpty }
-
-            // Apple's volatile text for this audio, by time estimate
-            let characters = Array(volatile.characters)
-            // Apple can revise a volatile result to be shorter than what was already consumed
-            volatileConsumed = min(volatileConsumed, characters.count)
-            let ranges = volatile.runs.compactMap(\.audioTimeRange)
-            var estimatedCut = volatileConsumed
-            if let rangeStart = ranges.first?.start.seconds, let rangeEnd = ranges.last?.end.seconds,
-               rangeStart < end {
-                estimatedCut = rangeEnd <= end
-                    ? characters.count
-                    : max(volatileConsumed, Self.cutIndex(in: characters, at: (end - rangeStart) / (rangeEnd - rangeStart)))
+            let consumedBefore = text.volatileConsumed
+            let result = text.settle(whisperText, from: start, to: end, mayWait: mayWait)
+            if DebugSettle.isEnabled {
+                DebugSettle.settle([
+                    "whisper": whisperText, "start": start, "end": end, "volatile": String(text.volatile.characters),
+                    "consumedBefore": consumedBefore, "consumedAfter": text.volatileConsumed,
+                    "heard": result.heard, "fallback": result.fallback ?? NSNull(), "mayWait": mayWait, "waits": result.waits,
+                ])
             }
-            let previewText = finalsText + String(characters[volatileConsumed..<estimatedCut])
-
-            // Even two characters (はい, そう) are a complete reply, but filler alone (ん, っ) is not
-            let previewLetters = letters(previewText)
-            let previewContent = previewText.filter { !Self.isPunctuation($0) }
-            // A short Whisper line in the wrong script ("Mira, Diego" for 未来永劫) while Apple heard Japanese
-            // is a mishearing. Longer non-Japanese lines are kept: in a meeting someone may really speak English.
-            // Apple must have heard more than a short reply, or an English "OK" would become Apple's 「はい」.
-            let wrongScript = Self.hasJapanese(previewText) && !Self.hasJapanese(whisperText)
-                && letters(whisperText) <= 12 && previewLetters >= 4
-            if previewLetters >= 2, !previewContent.allSatisfy(WhisperFilter.fillerCharacters.contains),
-               letters(whisperText) * 2 < previewLetters || wrongScript {
-                volatileConsumed = estimatedCut
-                return previewText.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-
-            if estimatedCut == characters.count || estimatedCut == volatileConsumed {
-                volatileConsumed = estimatedCut
-            } else {
-                // Count Whisper's characters into the volatile text, past what Apple's finals covered.
-                // Kanji and kana spellings of the same words differ in length, so move the cut to
-                // punctuation close by, where Apple marks the pause that ended Whisper's sentence.
-                var remaining = letters(whisperText) - letters(finalsText)
-                var index = volatileConsumed
-                while index < characters.count, remaining > 0 {
-                    if !Self.isPunctuation(characters[index]) { remaining -= 1 }
-                    index += 1
-                }
-                // Better still: where Whisper's last few characters also appear in Apple's text nearby
-                let tail = Array(whisperText.filter { !Self.isPunctuation($0) }.suffix(3))
-                let lowest = max(volatileConsumed + tail.count, index - 4)
-                let highest = min(characters.count, index + 4)
-                let candidates = lowest <= highest ? Array(lowest...highest) : []
-                if tail.count == 3,
-                   let match = candidates
-                    .filter({ Array(characters[($0 - tail.count)..<$0]) == tail })
-                    .min(by: { abs($0 - index) < abs($1 - index) }) {
-                    index = match
-                }
-                let nearby = max(volatileConsumed, index - 3)..<min(characters.count, index + 3)
-                if let punctuation = nearby
-                    .filter({ Self.isPunctuation(characters[$0]) && !characters[$0].isWhitespace })
-                    .min(by: { abs($0 + 1 - index) < abs($1 + 1 - index) }) {
-                    index = punctuation + 1
-                }
-                while index < characters.count, Self.isPunctuation(characters[index]) {
-                    index += 1
-                }
-                volatileConsumed = index
-            }
-            return nil
+            return result
         }
-    }
-
-    /// Index after which `fraction` of `characters` lies, moved to nearby punctuation where pauses usually fall.
-    private static func cutIndex(in characters: [Character], at fraction: Double) -> Int {
-        let estimate = Int((Double(characters.count) * fraction).rounded())
-        let window = max(0, estimate - 8)..<min(characters.count, estimate + 8)
-        let snapped = window
-            .filter { isPunctuation(characters[$0]) && !characters[$0].isWhitespace }
-            .map { $0 + 1 }
-            .min { abs($0 - estimate) < abs($1 - estimate) }
-        return min(snapped ?? estimate, characters.count)
     }
 
     /// True when `text` contains Japanese: CJK punctuation, kana (including half-width) or kanji.
-    static func hasJapanese(_ text: String) -> Bool {
-        text.unicodeScalars.contains {
-            switch $0.value {
-            case 0x3000...0x30FF, 0x3400...0x4DBF, 0x4E00...0x9FFF, 0xF900...0xFAFF, 0xFF66...0xFF9F, 0x20000...0x3FFFD:
-                true
-            default:
-                false
-            }
-        }
-    }
-
-    private static func isPunctuation(_ character: Character) -> Bool {
-        character.isPunctuation || character.isWhitespace || character.isSymbol
-    }
-
-    private static func words(in text: AttributedString, after time: Double) -> String {
-        var result = ""
-        for run in text.runs {
-            let piece = String(text[run.range].characters)
-            if let range = run.audioTimeRange {
-                // Keep words that are mostly after the cut
-                if (range.start.seconds + range.end.seconds) / 2 > time { result += piece }
-            } else if !result.isEmpty {
-                // Untimed text (like punctuation) follows the word before it
-                result += piece
-            }
-        }
-        return result
-    }
+    static func hasJapanese(_ text: String) -> Bool { PreviewText.hasJapanese(text) }
 }
 
 // MARK: - PendingAudio
@@ -841,6 +642,31 @@ enum AudioLevel {
 // MARK: - WhisperFilter
 
 enum WhisperFilter {
+    /// The checks that drop a final Whisper line, each of which `--no-filter` can turn off.
+    enum Check: String, ExpressibleByArgument, CaseIterable, Sendable {
+        /// Stock phrases Whisper invents on silence (ご視聴ありがとうございました) and lines of fillers
+        case hallucination
+        /// Whisper is very unsure of the line (average token log-probability below -1.2)
+        case confidence
+        /// The line compresses too well: Whisper looping
+        case compression
+        /// A phrase repeated back to back for most of the line: Whisper looping
+        case repetition
+        /// The line is the --vocabulary list read back
+        case vocabulary
+        /// A line nearly the same as a recent one that isn't heard again without that line as the prompt
+        case duplicate
+        /// Every check above
+        case all
+
+        static let every = Set(allCases).subtracting([.all])
+
+        /// The checks left on when `disabled` are turned off.
+        static func enabled(disabling disabled: [Check]) -> Set<Check> {
+            disabled.contains(.all) ? [] : every.subtracting(disabled)
+        }
+    }
+
     /// Phrases Whisper tends to invent on music or silence (learned from video subtitles). Matched as
     /// regular expressions to also catch misspellings like ご視力ありがとうございました, and only when
     /// the phrase is essentially the whole line, so real speech that contains these words is kept.
@@ -881,10 +707,26 @@ enum WhisperFilter {
     /// reciting the vocabulary prompt. Only applied to final text: tentative guesses on partial speech
     /// are often low-confidence, and hiding them would delay the captions.
     static func isUnreliable(_ segment: TranscriptionSegment, vocabulary: [String] = []) -> Bool {
+        unreliability(of: segment, vocabulary: vocabulary) != nil
+    }
+
+    /// Why `isUnreliable` is true for `segment`, or nil.
+    static func unreliability(of segment: TranscriptionSegment, vocabulary: [String] = [],
+                              checks: Set<Check> = Check.every) -> String? {
         let content = letters(segment.text)
-        if segment.noSpeechProb > 0.6, content.count <= 4 || segment.avgLogprob < -1 { return true }
-        if segment.avgLogprob < -1.2 || segment.compressionRatio > 2.4 { return true }
-        return hasRepeatedPhrase(content) || recitesVocabulary(content, vocabulary: vocabulary)
+        // No `noSpeechProb` test: WhisperKit leaves it at 0, and would set it for the whole decode, not the segment.
+        // -1.2 holds for Japanese too, despite its ~2.3× more tokens per character: on anime, lines at
+        // -0.6 and above match Apple's transcription 97% of the time, lines below -1.2 are noise or
+        // badly garbled speech, and almost none fall in between (BUG.md S4).
+        if checks.contains(.confidence), segment.avgLogprob < -1.2 {
+            return String(format: "low confidence (avgLogprob %.2f)", segment.avgLogprob)
+        }
+        if checks.contains(.compression), segment.compressionRatio > 2.4 {
+            return String(format: "compression ratio %.2f", segment.compressionRatio)
+        }
+        if checks.contains(.repetition), hasRepeatedPhrase(content) { return "repeated phrase" }
+        if checks.contains(.vocabulary), recitesVocabulary(content, vocabulary: vocabulary) { return "recites the vocabulary" }
+        return nil
     }
 
     /// True when a phrase of 2–20 characters repeats back to back for at least 20 characters, making up
@@ -979,6 +821,37 @@ enum WhisperModelStore {
         downloadBase.appending(path: "models/\(repo)/\(variant)", directoryHint: .isDirectory)
     }
 
+    /// The model the last capture used. `yap web` restarts captioning whenever its settings change,
+    /// and most changes don't need a different model, so the next capture can use it again.
+    @MainActor private static var current: (key: String, whisper: WhisperKit)?
+
+    /// The model `model` and `repo` name, as "variant (repository, n-layer decoder)". Variant names don't
+    /// say which models are turbo: openai_whisper-large-v3_turbo is the full 32-layer decoder, while the
+    /// default openai_whisper-large-v3-v20240930 is turbo, with 4.
+    static func describe(model: String, repo: String?) -> String {
+        let shortcut = shortcuts[model]
+        let variant = shortcut?.variant ?? model
+        let repo = repo ?? shortcut?.repo ?? defaultRepo
+        var details = [repo]
+        if let data = try? Data(contentsOf: localFolder(variant: variant, repo: repo).appending(path: "config.json")),
+           let config = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let layers = config["decoder_layers"] as? Int {
+            details.append("\(layers)-layer decoder")
+        }
+        return "\(variant) (\(details.joined(separator: ", ")))"
+    }
+
+    /// `load(model:repo:)`, or the model already loaded if it's the same one.
+    @MainActor static func loaded(model: String, repo: String?) async throws -> WhisperKit {
+        let key = "\(repo ?? "")|\(model)"
+        if let current, current.key == key { return current.whisper }
+        // Let the old model go before loading another, rather than holding both in memory
+        current = nil
+        nonisolated(unsafe) let whisper = try await load(model: model, repo: repo)
+        current = (key, whisper)
+        return whisper
+    }
+
     /// Downloads the model on first use (with a progress bar) and loads it. `model` is a variant
     /// name in `repo` (default: `defaultRepo`) or one of the `shortcuts`.
     static func load(model: String, repo: String?) async throws -> WhisperKit {
@@ -1005,12 +878,20 @@ enum WhisperModelStore {
                     let callAsFunction: (Double) -> Void
                 }
                 let reportProgress = ReportProgress(callAsFunction: progressCallback)
-                downloaded = try await WhisperKit.download(
-                    variant: variant,
-                    downloadBase: downloadBase,
-                    from: repo
-                ) { progress in
-                    reportProgress.callAsFunction(progress.fractionCompleted)
+                do {
+                    downloaded = try await WhisperKit.download(
+                        variant: variant,
+                        downloadBase: downloadBase,
+                        from: repo
+                    ) { progress in
+                        reportProgress.callAsFunction(progress.fractionCompleted)
+                    }
+                } catch WhisperError.modelsUnavailable(let message) where message.hasPrefix("No models found") {
+                    // WhisperKit's message is the file pattern it searched for; list what there is instead
+                    let available = repo == defaultRepo
+                        ? ((try? await WhisperKit.fetchAvailableModels(from: repo)) ?? []).sorted()
+                        : []
+                    throw ListenError.unknownWhisperModel(model, repo: repo, available: available)
                 }
             }
             if let downloaded { folder = downloaded }
@@ -1026,6 +907,7 @@ enum WhisperModelStore {
             modelFolder: folder.path,
             tokenizerFolder: downloadBase,
             // The GPU runs the audio encoder faster than the Neural Engine on M-series Macs (~0.4 s vs ~1 s per decode)
+            // The text decoder is as fast on the Neural Engine as on the GPU (measured), so it stays there
             computeOptions: ModelComputeOptions(audioEncoderCompute: .cpuAndGPU),
             verbose: false,
             logLevel: .error,

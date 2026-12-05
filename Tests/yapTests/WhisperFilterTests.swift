@@ -1,4 +1,5 @@
 import Testing
+import WhisperKit
 @testable import yap
 
 @Suite struct WhisperFilterTests {
@@ -61,5 +62,41 @@ import Testing
         #expect(ApplePreview.hasJapanese("、。"))
         #expect(ApplePreview.hasJapanese("ｱｲｳ"))
         #expect(ApplePreview.hasJapanese("𠮷"))
+    }
+
+    @Test func checksCanBeTurnedOff() {
+        let unsure = TranscriptionSegment(text: "何かが聞こえた", avgLogprob: -1.5)
+        #expect(WhisperFilter.unreliability(of: unsure) != nil)
+        #expect(WhisperFilter.unreliability(of: unsure, checks: WhisperFilter.Check.enabled(disabling: [.confidence])) == nil)
+        #expect(WhisperFilter.unreliability(of: unsure, checks: WhisperFilter.Check.enabled(disabling: [.compression])) != nil)
+
+        let echo = TranscriptionSegment(text: "アテナ、ハーデス、聖闘士、黄金聖闘士、冥闘士、聖域")
+        #expect(WhisperFilter.unreliability(of: echo, vocabulary: vocabulary) == "recites the vocabulary")
+        #expect(WhisperFilter.unreliability(of: echo, vocabulary: vocabulary, checks: WhisperFilter.Check.enabled(disabling: [.all])) == nil)
+    }
+
+    @Test func noFilterOption() throws {
+        let listen = try Listen.parse(["--engine", "whisper", "--no-filter", "confidence", "--no-filter", "duplicate"])
+        #expect(WhisperFilter.Check.enabled(disabling: listen.noFilter) == [.hallucination, .compression, .repetition, .vocabulary])
+        #expect(WhisperFilter.Check.enabled(disabling: []) == WhisperFilter.Check.every)
+        #expect(!WhisperFilter.Check.every.contains(.all))
+        #expect(throws: (any Error).self) { try Listen.parse(["--no-filter", "confidence"]) }
+        #expect(throws: (any Error).self) { try Listen.parse(["--engine", "whisper", "--no-filter", "loudness"]) }
+    }
+}
+
+/// BUG.md S1: say which model was loaded, and list the real names when one is mistyped.
+@Suite struct WhisperModelNamingTests {
+    @Test func modelNotDownloadedIsDescribedByNameAndRepository() {
+        #expect(WhisperModelStore.describe(model: "no-such-model", repo: nil) == "no-such-model (argmaxinc/whisperkit-coreml)")
+        #expect(WhisperModelStore.describe(model: "kotoba-whisper-v2.2", repo: "someone/elsewhere").hasSuffix("(someone/elsewhere)"))
+    }
+
+    @Test func unknownModelListsWhatThereIs() {
+        let message = ListenError.unknownWhisperModel("large-v3", repo: "argmaxinc/whisperkit-coreml", available: ["openai_whisper-large-v3", "openai_whisper-small"])
+            .localizedDescription
+        #expect(message.contains("\"large-v3\""))
+        #expect(message.contains("openai_whisper-large-v3, openai_whisper-small"))
+        #expect(message.contains("kotoba-whisper-v2.2"))
     }
 }

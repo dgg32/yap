@@ -1,0 +1,570 @@
+// The page `yap web` serves. Kept in the binary, so a copied `yap` needs no other files.
+let webPage = #"""
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>yap · live captions</title>
+<style>
+:root {
+  --bg: #0f1115; --panel: #171a21; --panel-2: #1e222b; --line: #2a2f3a;
+  --text: #e8eaef; --muted: #8b92a1; --faint: #5b6271;
+  --accent: #5cc8ff; --good: #4ade80; --warn: #fbbf24; --bad: #f87171; --fix: #86efac;
+  --trans: #f5d0a9; --ruby: #fcd34d;
+  --size: 28px;
+  color-scheme: dark;
+}
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: #f6f7f9; --panel: #ffffff; --panel-2: #f0f2f5; --line: #dde1e7;
+    --text: #15181e; --muted: #5d6573; --faint: #9aa1ad;
+    --accent: #0b7fc1; --good: #16a34a; --warn: #b45309; --bad: #dc2626; --fix: #15803d;
+    --trans: #9a4d0b; --ruby: #a16207;
+    color-scheme: light;
+  }
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  background: var(--bg); color: var(--text);
+  font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Hiragino Sans", "PingFang SC", "Helvetica Neue", sans-serif;
+  display: flex; flex-direction: column;
+}
+button, select, input, textarea { font: inherit; color: inherit; }
+button {
+  background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px;
+  padding: 6px 12px; cursor: pointer;
+}
+button:hover { border-color: var(--faint); }
+button.primary { background: var(--accent); border-color: var(--accent); color: #04131c; font-weight: 600; }
+button.icon { padding: 6px 9px; line-height: 1; }
+button:disabled { opacity: .5; cursor: default; }
+
+header {
+  display: flex; align-items: center; gap: 12px; padding: 10px 16px;
+  border-bottom: 1px solid var(--line); background: var(--panel);
+}
+header h1 { font-size: 16px; margin: 0; font-weight: 700; letter-spacing: .02em; }
+.status { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; color: var(--muted); }
+.status .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--faint); flex: none; }
+.status[data-state="listening"] .dot { background: var(--good); animation: pulse 1.6s infinite; }
+.status[data-state="starting"] .dot { background: var(--warn); animation: pulse .8s infinite; }
+.status[data-state="error"] .dot { background: var(--bad); }
+.status .summary { color: var(--text); white-space: nowrap; }
+.status .message { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@keyframes pulse { 50% { opacity: .35; } }
+.actions { display: flex; gap: 8px; }
+
+main { flex: 1; display: flex; min-height: 0; }
+#transcript { flex: 1; overflow-y: auto; padding: 24px max(24px, 6vw) 40vh; }
+.session-head {
+  display: flex; align-items: center; gap: 10px; color: var(--faint); font-size: 12px;
+  margin: 28px 0 14px; text-transform: none;
+}
+.session-head::before, .session-head::after { content: ""; flex: 1; height: 1px; background: var(--line); }
+section:first-of-type .session-head { margin-top: 0; }
+
+.line { padding: 10px 0 14px; border-bottom: 1px solid color-mix(in srgb, var(--line) 50%, transparent); }
+.orig { font-size: var(--size); line-height: 1.75; font-weight: 500; }
+.orig rt { font-size: .45em; color: var(--ruby); font-weight: 400; }
+body.no-ruby .orig rt { display: none; }
+.heard { font-size: calc(var(--size) * .5); color: var(--muted); margin-top: 2px; }
+.heard::before { content: "✎ heard: "; color: var(--fix); }
+.line.corrected .orig { color: var(--fix); }
+body.no-heard .heard { display: none; }
+.trans { font-size: calc(var(--size) * .78); color: var(--trans); margin-top: 4px; line-height: 1.5; }
+body.no-trans .trans { display: none; }
+.line.pending .trans:empty::after {
+  content: "···"; color: var(--faint); letter-spacing: .2em; animation: pulse 1s infinite;
+}
+.line.pending.no-notes .trans:empty::after { content: none; }
+.copy { float: right; opacity: 0; font-size: 12px; padding: 2px 8px; margin-top: 6px; }
+.line:hover .copy { opacity: .8; }
+
+#live { font-size: var(--size); line-height: 1.75; min-height: calc(var(--size) * 1.8); padding: 10px 0; }
+#live .final { font-weight: 500; }
+#live .tentative { color: var(--muted); }
+
+body.caption #transcript { display: flex; flex-direction: column; justify-content: flex-end; padding-bottom: 24px; }
+body.caption .line:not(.recent), body.caption .session-head { display: none; }
+body.caption { --size: 40px; }
+
+#jump {
+  position: fixed; bottom: 22px; left: 50%; transform: translateX(-50%);
+  display: none; box-shadow: 0 4px 18px rgba(0,0,0,.35);
+}
+#jump.show { display: block; }
+
+.empty { color: var(--muted); text-align: center; margin-top: 18vh; font-size: 16px; }
+.empty b { color: var(--text); }
+
+aside {
+  width: 380px; flex: none; border-left: 1px solid var(--line); background: var(--panel);
+  overflow-y: auto; padding: 18px 18px 30px; display: none;
+}
+body.settings-open aside { display: block; }
+aside h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 22px 0 10px; }
+aside h2:first-child { margin-top: 0; }
+.field { display: grid; gap: 4px; margin-bottom: 12px; }
+.field label { font-size: 13px; color: var(--muted); }
+.field select, .field input[type=text], .field input[type=number], textarea {
+  background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; padding: 7px 9px; width: 100%;
+}
+textarea { min-height: 110px; resize: vertical; font-family: ui-monospace, Menlo, monospace; font-size: 13px; }
+.check { display: flex; gap: 10px; align-items: flex-start; margin-bottom: 10px; cursor: pointer; }
+.check input { margin-top: 4px; }
+.check small, .hint { display: block; color: var(--muted); font-size: 12px; }
+.check.disabled { opacity: .45; cursor: default; }
+.row { display: flex; gap: 8px; align-items: center; }
+.row > * { flex: 1; }
+.banner { border-radius: 8px; padding: 9px 11px; font-size: 13px; margin-bottom: 14px; }
+.banner.warn { background: color-mix(in srgb, var(--warn) 15%, transparent); border: 1px solid color-mix(in srgb, var(--warn) 40%, transparent); }
+.banner code { font-size: 12px; }
+.apply { position: sticky; bottom: -30px; background: var(--panel); padding: 12px 0 4px; display: flex; gap: 8px; }
+.apply .dirty { color: var(--warn); font-size: 12px; align-self: center; }
+#logs { font: 12px/1.45 ui-monospace, Menlo, monospace; color: var(--muted); max-height: 180px; overflow-y: auto; white-space: pre-wrap; }
+input[type=range] { width: 100%; }
+@media (max-width: 820px) {
+  aside { position: fixed; inset: 53px 0 0 auto; width: min(380px, 100vw); z-index: 5; }
+  #transcript { padding-left: 16px; padding-right: 16px; }
+}
+</style>
+</head>
+<body>
+<header>
+  <h1>yap</h1>
+  <div class="status" id="status" data-state="stopped">
+    <span class="dot"></span>
+    <span class="summary" id="summary"></span>
+    <span class="message" id="message">Connecting…</span>
+  </div>
+  <div class="actions">
+    <button id="toggle" title="Start or stop captioning">Stop</button>
+    <button id="captionMode" class="icon" title="Caption mode: only the latest lines, large (C)">▭</button>
+    <button id="exportBtn" class="icon" title="Download the transcript">⤓</button>
+    <button id="settingsBtn" class="icon" title="Settings (S)">⚙</button>
+  </div>
+</header>
+<main>
+  <div id="transcript">
+    <div class="empty" id="empty">Play something with speech on this Mac, and the captions appear here.<br>
+      <span style="font-size:13px">Captions need Screen Recording permission for the terminal that runs <b>yap web</b>.</span></div>
+    <div id="sections"></div>
+    <div id="live" lang="ja"></div>
+  </div>
+  <aside>
+    <div id="keyWarning" class="banner warn" hidden>
+      No OpenCode key found, so the LLM settings won't work. Add <code>OPENCODE_API_KEY=…</code> to
+      <code>~/.config/yap/.env</code>, then apply again.
+    </div>
+
+    <h2>Display</h2>
+    <div class="field">
+      <label for="size">Text size</label>
+      <input type="range" id="size" min="16" max="64" step="2">
+    </div>
+    <label class="check"><input type="checkbox" id="showRuby"> <span>Furigana over kanji</span></label>
+    <label class="check"><input type="checkbox" id="showTrans"> <span>Translations</span></label>
+    <label class="check"><input type="checkbox" id="showHeard"> <span>What Whisper heard, under corrected lines</span></label>
+
+    <h2>Language</h2>
+    <div class="field">
+      <label for="locale">Spoken language</label>
+      <select id="locale" data-key="locale">
+        <option value="ja-JP">Japanese</option>
+        <option value="en-US">English</option>
+        <option value="zh-CN">Chinese (Mandarin)</option>
+        <option value="ko-KR">Korean</option>
+        <option value="fr-FR">French</option>
+        <option value="de-DE">German</option>
+        <option value="es-ES">Spanish</option>
+      </select>
+    </div>
+    <div class="field">
+      <label for="translate">Translate into</label>
+      <select id="translate" data-key="translate">
+        <option value="zh-Hans">Simplified Chinese</option>
+        <option value="zh-Hant">Traditional Chinese</option>
+        <option value="en">English</option>
+        <option value="ja">Japanese</option>
+        <option value="ko">Korean</option>
+        <option value="">Don't translate</option>
+      </select>
+    </div>
+
+    <h2>LLM</h2>
+    <label class="check" data-needs="whisper ja"><input type="checkbox" id="correct" data-key="correct">
+      <span>Fix misheard words<small>Homophones in the wrong kanji (構成 → 更生), checked against the reading.</small></span></label>
+    <label class="check" data-needs="whisper ja"><input type="checkbox" id="reading" data-key="reading">
+      <span>Readings<small>Furigana from the LLM, in the same request as the translation.</small></span></label>
+    <div class="field" data-needs="whisper translate">
+      <label for="translator">Translator</label>
+      <select id="translator" data-key="translator">
+        <option value="llm">LLM (with context)</option>
+        <option value="apple">Apple, on-device</option>
+      </select>
+    </div>
+    <div class="row">
+      <div class="field">
+        <label for="llmModel">Model</label>
+        <select id="llmModel" data-key="llmModel">
+          <option value="gpt-6-luna">gpt-6-luna (most accurate)</option>
+          <option value="glm-5.3-flash">glm-5.3-flash (faster)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="reasoningEffort">Reasoning</label>
+        <select id="reasoningEffort" data-key="reasoningEffort">
+          <option value="low">Low</option>
+          <option value="medium">Medium</option>
+          <option value="high">High</option>
+          <option value="default">Model's default</option>
+        </select>
+      </div>
+    </div>
+    <span class="hint" style="margin-top:-6px">gpt-6-luna reads names and context best; glm-5.3-flash answers sooner. More reasoning is slower.</span>
+
+    <h2>Recognition</h2>
+    <div class="field">
+      <label for="engine">Engine</label>
+      <select id="engine" data-key="engine">
+        <option value="whisper">Whisper (accurate, needed for LLM features)</option>
+        <option value="apple">Apple (fast, captions only)</option>
+      </select>
+    </div>
+    <div class="field" data-needs="whisper">
+      <label for="whisperModel">Whisper model</label>
+      <input type="text" id="whisperModel" data-key="whisperModel" list="whisperModels">
+      <datalist id="whisperModels">
+        <option value="openai_whisper-large-v3-v20240930">large-v3-turbo, 1.6 GB (best)</option>
+        <option value="openai_whisper-large-v3-v20240930_turbo_632MB">large-v3-turbo, 632 MB (8 GB Macs)</option>
+        <option value="kotoba-whisper-v2.2">kotoba-whisper v2.2 (Japanese TV)</option>
+      </datalist>
+    </div>
+    <div class="field" data-needs="whisper">
+      <label for="vad">Pause detection</label>
+      <select id="vad" data-key="vad">
+        <option value="silero">Silero voice detection (works under music)</option>
+        <option value="energy">Loudness</option>
+      </select>
+    </div>
+    <label class="check" data-needs="whisper"><input type="checkbox" id="preview" data-key="preview">
+      <span>Live preview<small>Apple's engine shows words as they're heard, and fills in lines Whisper loses.</small></span></label>
+
+    <h2>Vocabulary</h2>
+    <div class="field">
+      <textarea id="vocabulary" data-key="vocabulary" placeholder="One name or term per line.&#10;Add a reading with =, e.g. 一輝=かずき&#10;# Lines starting with # are ignored"></textarea>
+      <span class="hint">Steers Whisper's spelling. Keep it short: each term slows every line a little.</span>
+    </div>
+
+    <h2>Audio</h2>
+    <div class="field">
+      <label for="input">Play a file instead of system audio</label>
+      <input type="text" id="input" data-key="input" placeholder="Leave empty for system audio, or ~/Movies/episode.mkv">
+    </div>
+    <div class="field">
+      <label for="inputSpeed">File playback speed</label>
+      <input type="number" id="inputSpeed" data-key="inputSpeed" min="0.25" max="8" step="0.25">
+    </div>
+
+    <div class="apply">
+      <button class="primary" id="applyBtn">Apply &amp; restart</button>
+      <button id="defaultsBtn" title="Fill in the default settings">Defaults</button>
+      <span class="dirty" id="dirty" hidden>Not applied</span>
+    </div>
+
+    <h2>Messages</h2>
+    <div id="logs"></div>
+  </aside>
+</main>
+<button id="jump">↓ Latest</button>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const transcript = $("transcript"), sectionsEl = $("sections"), liveEl = $("live");
+const names = {
+  "ja-JP": "Japanese", "en-US": "English", "zh-CN": "Chinese", "ko-KR": "Korean", "fr-FR": "French",
+  "de-DE": "German", "es-ES": "Spanish", "zh-Hans": "Simplified Chinese", "zh-Hant": "Traditional Chinese",
+  "en": "English", "ja": "Japanese", "ko": "Korean",
+};
+let server = { settings: null, defaults: null, hasLLMKey: true };
+let session = { id: null, settings: null, el: null, lines: new Map() };
+let running = false;
+
+// ---------- Display preferences (kept in this browser) ----------
+const prefs = Object.assign({ size: 28, ruby: true, trans: true, heard: true, caption: false },
+  JSON.parse(localStorage.getItem("yap.prefs") || "{}"));
+function applyPrefs() {
+  document.documentElement.style.setProperty("--size", prefs.size + "px");
+  document.body.classList.toggle("no-ruby", !prefs.ruby);
+  document.body.classList.toggle("no-trans", !prefs.trans);
+  document.body.classList.toggle("no-heard", !prefs.heard);
+  document.body.classList.toggle("caption", prefs.caption);
+  if (prefs.caption) document.body.style.removeProperty("--size");
+  $("size").value = prefs.size; $("showRuby").checked = prefs.ruby;
+  $("showTrans").checked = prefs.trans; $("showHeard").checked = prefs.heard;
+  localStorage.setItem("yap.prefs", JSON.stringify(prefs));
+}
+$("size").oninput = (e) => { prefs.size = +e.target.value; prefs.caption = false; applyPrefs(); };
+$("showRuby").onchange = (e) => { prefs.ruby = e.target.checked; applyPrefs(); };
+$("showTrans").onchange = (e) => { prefs.trans = e.target.checked; applyPrefs(); };
+$("showHeard").onchange = (e) => { prefs.heard = e.target.checked; applyPrefs(); };
+$("captionMode").onclick = () => { prefs.caption = !prefs.caption; applyPrefs(); scrollToEnd(true); };
+applyPrefs();
+
+// ---------- Scrolling ----------
+let follow = true;
+transcript.addEventListener("scroll", () => {
+  follow = transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight < 120 + window.innerHeight * 0.4;
+  $("jump").classList.toggle("show", !follow);
+});
+function scrollToEnd(force) {
+  if (!follow && !force) return;
+  transcript.scrollTop = transcript.scrollHeight;
+}
+$("jump").onclick = () => { follow = true; scrollToEnd(true); $("jump").classList.remove("show"); };
+
+// ---------- Captions ----------
+function summary(s) {
+  if (!s) return "";
+  const parts = [names[s.locale] || s.locale];
+  if (s.engine === "whisper" && s.translate) parts[0] += " → " + (names[s.translate] || s.translate);
+  if (s.engine !== "whisper") parts.push("Apple engine");
+  else {
+    const ja = s.locale.startsWith("ja");
+    const llm = [ja && s.correct && "fixes", ja && s.reading && "readings"].filter(Boolean);
+    if (s.translate && s.translator === "llm") llm.push("translation");
+    if (llm.length) parts.push("LLM " + llm.join(", "));
+  }
+  if (s.input) parts.push("file");
+  return parts.join(" · ");
+}
+
+function startSession(ev) {
+  session.id = ev.id; session.settings = ev.settings; session.lines = new Map();
+  let el = sectionsEl.querySelector(`section[data-id="${ev.id}"]`);
+  if (el) el.replaceChildren(); // A reconnect replays this session from the start
+  else {
+    el = document.createElement("section");
+    el.dataset.id = ev.id;
+    sectionsEl.append(el);
+  }
+  const head = document.createElement("div");
+  head.className = "session-head";
+  head.textContent = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) + " · " + summary(ev.settings);
+  el.append(head);
+  session.el = el;
+  liveEl.lang = ev.settings.locale;
+  liveEl.replaceChildren();
+  $("summary").textContent = summary(ev.settings);
+}
+
+function expectsNotes(s) {
+  if (!s || s.engine !== "whisper") return false;
+  return !!s.translate || (s.locale.startsWith("ja") && (s.correct || s.reading));
+}
+
+function addLine(ev) {
+  $("empty").hidden = true;
+  const s = session.settings || {};
+  const el = document.createElement("article");
+  el.className = "line pending" + (expectsNotes(s) ? "" : " no-notes");
+  const orig = document.createElement("div");
+  orig.className = "orig"; orig.lang = s.locale || "ja"; orig.textContent = ev.text;
+  const copy = document.createElement("button");
+  copy.className = "copy"; copy.textContent = "Copy";
+  copy.onclick = () => {
+    navigator.clipboard.writeText([line.text, line.translation].filter(Boolean).join("\n"));
+    copy.textContent = "Copied"; setTimeout(() => (copy.textContent = "Copy"), 1200);
+  };
+  const trans = document.createElement("div");
+  trans.className = "trans"; trans.lang = s.translate || "";
+  el.append(copy, orig, trans);
+  const line = { el, orig, trans, heard: ev.text, text: ev.text, translation: "" };
+  session.lines.set(String(ev.id), line);
+  session.el.append(el);
+  markRecent();
+  liveEl.replaceChildren();
+  scrollToEnd();
+}
+
+function applyNote(ev) {
+  const line = session.lines.get(String(ev.line));
+  if (!line) return;
+  if (ev.kind === "correction") {
+    line.text = ev.text;
+    line.orig.textContent = ev.text;
+    line.el.classList.add("corrected");
+    const heard = document.createElement("div");
+    heard.className = "heard"; heard.lang = line.orig.lang; heard.textContent = line.heard;
+    line.orig.after(heard);
+  } else if (ev.kind === "reading") {
+    if (ev.ruby) {
+      line.orig.replaceChildren(...ev.ruby.map(([text, reading]) => {
+        if (!reading) return document.createTextNode(text);
+        const r = document.createElement("ruby");
+        const rt = document.createElement("rt");
+        rt.textContent = reading;
+        r.append(text, rt);
+        return r;
+      }));
+    } else {
+      line.orig.title = ev.text;
+    }
+  } else if (ev.kind === "translation") {
+    line.translation = ev.text;
+    line.trans.textContent = ev.text;
+  }
+  scrollToEnd();
+}
+
+function markRecent() {
+  const all = sectionsEl.querySelectorAll(".line");
+  document.querySelectorAll(".line.recent").forEach((e) => e.classList.remove("recent"));
+  [...all].slice(-2).forEach((e) => e.classList.add("recent"));
+}
+
+function renderLive(ev) {
+  const f = document.createElement("span"); f.className = "final"; f.textContent = ev.final;
+  const t = document.createElement("span"); t.className = "tentative"; t.textContent = ev.tentative;
+  liveEl.replaceChildren(f, t);
+  if (ev.final || ev.tentative) $("empty").hidden = true;
+  scrollToEnd();
+}
+
+// ---------- Status ----------
+function setState(ev) {
+  running = ev.state !== "stopped";
+  const failed = ev.state === "stopped" && ev.message && !/^(Stopped|Finished)/.test(ev.message);
+  $("status").dataset.state = failed ? "error" : ev.state;
+  $("message").textContent = ev.message || "";
+  $("message").title = ev.message || "";
+  $("toggle").textContent = running ? "Stop" : "Start";
+  if (!running) liveEl.replaceChildren();
+}
+function addLog(text) {
+  const logs = $("logs");
+  logs.textContent += text + "\n";
+  if (logs.textContent.length > 20000) logs.textContent = logs.textContent.slice(-15000);
+  logs.scrollTop = logs.scrollHeight;
+  if ($("status").dataset.state === "starting") $("message").textContent = text;
+}
+
+// ---------- Events ----------
+function connect() {
+  const es = new EventSource("/events");
+  es.onmessage = (e) => {
+    const ev = JSON.parse(e.data);
+    switch (ev.type) {
+      case "session": startSession(ev); break;
+      case "state": setState(ev); break;
+      case "log": addLog(ev.text); break;
+      case "live": renderLive(ev); break;
+      case "line": addLine(ev); break;
+      case "note": applyNote(ev); break;
+      case "notesDone": session.lines.get(String(ev.line))?.el.classList.remove("pending"); break;
+    }
+  };
+  es.onerror = () => {
+    $("status").dataset.state = "error";
+    $("message").textContent = "Lost the connection to yap web. Retrying…";
+  };
+}
+
+// ---------- Settings ----------
+const fields = [...document.querySelectorAll("[data-key]")];
+function formSettings() {
+  const s = { ...(server.settings || {}) };
+  for (const f of fields) {
+    s[f.dataset.key] = f.type === "checkbox" ? f.checked : f.type === "number" ? +f.value || 1 : f.value;
+  }
+  return s;
+}
+function fillForm(s) {
+  // A model set by hand in web.json still shows, as an extra choice
+  const model = $("llmModel");
+  if (s.llmModel && ![...model.options].some((o) => o.value === s.llmModel)) model.add(new Option(s.llmModel, s.llmModel));
+  for (const f of fields) {
+    const v = s[f.dataset.key];
+    if (f.type === "checkbox") f.checked = !!v; else f.value = v ?? "";
+  }
+  updateForm();
+}
+function updateForm() {
+  const s = formSettings();
+  const whisper = s.engine === "whisper", ja = s.locale.startsWith("ja");
+  document.querySelectorAll("[data-needs]").forEach((el) => {
+    const needs = el.dataset.needs.split(" ");
+    const ok = needs.every((n) => (n === "whisper" ? whisper : n === "ja" ? ja : n === "translate" ? !!s.translate : true));
+    el.classList.toggle("disabled", !ok);
+    el.querySelectorAll("input, select").forEach((i) => (i.disabled = !ok));
+  });
+  $("translate").disabled = !whisper;
+  const usesLLM = whisper && ((s.translate && s.translator === "llm") || (ja && s.correct));
+  $("llmModel").disabled = $("reasoningEffort").disabled = !usesLLM;
+  $("keyWarning").hidden = server.hasLLMKey || !usesLLM;
+  $("dirty").hidden = sameAsServer(s);
+}
+function sameAsServer(s) {
+  return server.settings && Object.keys(s).every((k) => s[k] === server.settings[k]);
+}
+fields.forEach((f) => f.addEventListener("input", updateForm));
+fields.forEach((f) => f.addEventListener("change", updateForm));
+
+async function loadSettings() {
+  const r = await fetch("/api/settings");
+  server = await r.json();
+  fillForm(server.settings);
+}
+$("applyBtn").onclick = async () => {
+  $("applyBtn").disabled = true;
+  try {
+    const r = await fetch("/api/settings", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(formSettings()),
+    });
+    if (!r.ok) throw new Error(await r.text());
+    server = await r.json();
+    fillForm(server.settings);
+  } catch (e) {
+    alert("Couldn't apply the settings: " + e.message);
+  } finally {
+    $("applyBtn").disabled = false;
+  }
+};
+$("defaultsBtn").onclick = () => fillForm({ ...server.defaults, vocabulary: $("vocabulary").value, input: "" });
+$("settingsBtn").onclick = () => document.body.classList.toggle("settings-open");
+$("toggle").onclick = () => fetch(running ? "/api/stop" : "/api/start", { method: "POST", headers: { "Content-Type": "application/json" } });
+
+// ---------- Export ----------
+$("exportBtn").onclick = () => {
+  const lines = [];
+  sectionsEl.querySelectorAll("section").forEach((sec) => {
+    lines.push("## " + (sec.querySelector(".session-head")?.textContent || ""));
+    sec.querySelectorAll(".line").forEach((el) => {
+      const orig = el.querySelector(".orig");
+      const plain = [...orig.childNodes].map((n) => (n.nodeName === "RUBY" ? n.firstChild.textContent : n.textContent)).join("");
+      lines.push(plain);
+      const t = el.querySelector(".trans").textContent;
+      if (t) lines.push(t);
+      lines.push("");
+    });
+  });
+  const blob = new Blob([lines.join("\n")], { type: "text/plain" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "yap-" + new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-") + ".txt";
+  a.click();
+};
+
+document.addEventListener("keydown", (e) => {
+  if (e.target.matches("input, textarea, select") || e.metaKey || e.ctrlKey) return;
+  if (e.key === "s") $("settingsBtn").click();
+  if (e.key === "c") $("captionMode").click();
+});
+
+loadSettings().then(connect);
+</script>
+</body>
+</html>
+"""#

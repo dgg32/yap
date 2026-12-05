@@ -4,6 +4,30 @@ A CLI for on-device speech transcription using [Speech.framework](https://develo
 
 ![Demo](https://github.com/user-attachments/assets/326de51d-5a58-4c96-9d6c-98b07e6d9e58)
 
+### Quick start
+
+Live Japanese captions of whatever your Mac is playing, with misheard words corrected and each line translated into Simplified Chinese:
+
+```bash
+git clone https://github.com/dgg32/yap.git && cd yap
+swift build -c release
+mkdir -p ~/.config/yap && echo "OPENCODE_API_KEY=oc_sk_…" >> ~/.config/yap/.env   # your OpenCode key
+
+.build/release/yap listen -l ja-JP --engine whisper --translate zh-Hans --translator llm --correct
+```
+
+The captions appear in the terminal: what Whisper heard in cyan, a corrected line in green with ✎ when the LLM fixed a word, and the translation under it. Press Ctrl+C to stop. Your terminal app needs Screen Recording permission to capture system audio (System Settings > Privacy & Security > Screen Recording, then restart the terminal), and the first run downloads the Whisper model (about 1.6 GB). Add `--reading` for a hiragana reading of each line. See [Installation](#installation) and [Live captions with LLM translation](#live-captions-with-llm-translation) for details.
+
+### Captions in the browser
+
+```bash
+yap web
+```
+
+This opens http://localhost:8765 and starts captioning what your Mac plays: Japanese with Whisper, misheard words fixed and furigana read by the LLM, and each line translated into Simplified Chinese. Open the settings (⚙ or `S`) to change the languages, the LLM model, the Whisper model, the vocabulary or the text size, or to play a file instead of system audio. **Apply & restart** saves them in `~/.config/yap/web.json` and restarts captioning with them. Caption mode (▭ or `C`) shows only the latest lines, in large type, and ⤓ downloads the transcript.
+
+It needs the same setup as `yap listen`: an OpenCode key in `~/.config/yap/.env` for the LLM features, and Screen Recording permission for the terminal. The page only accepts connections from this Mac. Use `--port` to serve it on another port and `--no-open` to not open the browser.
+
 ### Usage
 
 ```
@@ -46,6 +70,34 @@ To update, run `git pull` and `swift build -c release` again, then repeat the co
 
 > `brew install yap` and `mint install finnvoor/yap` install the original yap, without this fork's features. If you have one of them installed, uninstall it, or make sure `which yap` points to this build.
 
+### Live captions with LLM translation
+
+These commands caption whatever your Mac is playing in Japanese with Whisper, and translate each line into Simplified Chinese with GPT-6 Luna through [OpenCode](https://opencode.ai).
+
+1. Put your OpenCode API key in a `.env` file, either in the directory you run yap from or in `~/.config/yap/.env`:
+
+   ```
+   OPENCODE_API_KEY=oc_sk_…
+   ```
+
+2. Start captioning:
+
+   ```bash
+   # Live captions in the terminal
+   yap listen -l ja-JP --engine whisper --translate zh-Hans --translator llm
+
+   # Also save them as bilingual SRT subtitles
+   yap listen -l ja-JP --engine whisper --translate zh-Hans --translator llm --srt > captions.srt
+
+   # Also let the LLM fix misheard words (構成 → 更生), shown in green under the line
+   yap listen -l ja-JP --engine whisper --translate zh-Hans --translator llm --correct
+
+   # Try it on a recording instead of live audio
+   yap listen -l ja-JP --engine whisper --translate zh-Hans --translator llm --input episode.mkv
+   ```
+
+Use `--translate en` for English, or leave out `--translator llm` for Apple's on-device translation. `--correct` also works without `--translate`. The caption lines are sent to OpenCode. For the other settings, the fallback to Apple, and the Whisper setup, see [Translation](#translation), [Correcting misheard words](#correcting-misheard-words) and [Setting up Whisper](#setting-up-whisper).
+
 ### Examples
 
 #### Transcribe a YouTube video using yap and [yt-dlp](https://github.com/yt-dlp/yt-dlp)
@@ -83,7 +135,7 @@ yap video.mp4 --json --word-timestamps -o transcript.json
 `yap listen` transcribes system audio in real time — anything playing on your computer.
 
 ```
-USAGE: yap listen [--locale <locale>] [--censor] [--txt] [--srt] [--vtt] [--json] [--max-length <max-length>] [--word-timestamps] [--fast] [--no-fast] [--vocabulary <vocabulary>] [--engine <engine>] [--whisper-model <whisper-model>] [--whisper-repo <whisper-repo>] [--vad <vad>] [--preview] [--no-preview] [--translate <translate>] [--reading] [--input <input>] [--input-speed <input-speed>]
+USAGE: yap listen [--locale <locale>] [--censor] [--txt] [--srt] [--vtt] [--json] [--max-length <max-length>] [--word-timestamps] [--fast] [--no-fast] [--vocabulary <vocabulary>] [--engine <engine>] [--whisper-model <whisper-model>] [--whisper-repo <whisper-repo>] [--vad <vad>] [--preview] [--no-preview] [--translate <translate>] [--translator <translator>] [--correct] [--reading] [--input <input>] [--input-speed <input-speed>]
 
 OPTIONS:
   -l, --locale <locale>   (default: current)
@@ -119,6 +171,12 @@ OPTIONS:
                           (default: --preview)
   --translate <translate> With --engine whisper, translate each final line into
                           this language (e.g. en, zh-Hans, zh-Hant).
+  --translator <translator>
+                          With --translate, which translator to use: apple
+                          (on-device) or llm (a chat model through OpenCode).
+                          (values: apple, llm; default: apple)
+  --correct               With --engine whisper, have the LLM fix misheard words
+                          in each final line (e.g. 構成 → 更生).
   --reading               With --engine whisper, show the hiragana reading of
                           each final line that has kanji.
   --input <input>         Play an audio or video file through the live pipeline
@@ -135,7 +193,7 @@ OPTIONS:
 
 In the default text output, captions appear while someone is still speaking. The in-progress text is shown dimmed and redrawn in place as the transcription improves, and it's replaced by normal text once it's final. With `--engine whisper`, when the first part of a sentence becomes final, it stays on the line and the dimmed text continues after it; a new line starts when the sentence ends. When the output is piped or redirected, only final lines are written.
 
-With `--engine whisper`, the dimmed text comes from Apple's engine, so words appear as soon as they're heard. When the speaker pauses, Whisper's corrected sentence replaces them, usually about 1.5–2 s after the speaker stops. If Whisper's output for a stretch of audio is missing most of what Apple heard (for example because Whisper looped or recited the vocabulary and was filtered out), Apple's text is kept as the final line, so nothing is lost. This fallback also applies to SRT, VTT and JSON output and to piped text, where Apple's engine runs without showing anything live. Use `--no-preview` to use Whisper alone; on a terminal its in-progress text then updates about once a second.
+With `--engine whisper`, the dimmed text comes from Apple's engine, so words appear as soon as they're heard. When the speaker pauses, Whisper's corrected sentence replaces them, usually about 1.5–2 s after the speaker stops. If Whisper's output for a stretch of audio is missing most of what Apple heard (for example because Whisper looped or recited the vocabulary and was filtered out), Apple's text is kept as the final line, so nothing is lost. This fallback also applies to SRT, VTT and JSON output and to piped text, where Apple's engine runs without showing anything live. Use `--no-preview` to use Whisper alone; on a terminal its in-progress text then updates about once a second, and it costs about a third more CPU than the preview.
 
 #### Engines
 
@@ -169,7 +227,7 @@ yap listen --engine whisper -l ja-JP
 - **Other models:** `--whisper-model kotoba-whisper-v2.2` uses [kotoba-whisper](https://huggingface.co/kotoba-tech/kotoba-whisper-v2.2), a version of Whisper retrained on Japanese TV speech, via a [community Core ML conversion](https://huggingface.co/yslinear/kotoba-whisper-v2.2-coreml) (about 1.5 GB). It writes little punctuation and doesn't follow `--vocabulary` as well. Any other WhisperKit model can be loaded with `--whisper-repo <huggingface repo> --whisper-model <folder name>`.
 - **Removing it:** delete `~/Library/Application Support/yap/whisper`.
 
-Set `-l` to the language being spoken; Whisper uses its language code (`ja-JP` → Japanese). With the Whisper engine, a line becomes final after a pause of about 0.4 s, or 0.8 s if it's shorter than 3 seconds, so that sentences aren't cut into fragments too short to transcribe well. Whisper is also given the previous line as context. Speech and pauses are detected with [Silero VAD](https://github.com/snakers4/silero-vad), a small neural network that tells voices apart from music, noise and silence, so pauses are found under background music too and Whisper isn't run on sounds that aren't speech. Its model (under 1 MB) is downloaded on first use to `~/Library/Application Support/yap/vad`. With `--vad energy`, or if the model can't be downloaded, pauses are detected by loudness compared with the background level of the last 20 seconds instead. Speech that runs on without any pause is split at its least speech-like moment after 10 seconds.
+Set `-l` to the language being spoken; Whisper uses its language code (`ja-JP` → Japanese). With the Whisper engine, a line becomes final after a pause of about 0.4 s, or 0.8 s if it's shorter than 3 seconds, so that sentences aren't cut into fragments too short to transcribe well. Whisper starts transcribing as soon as the speaker has been quiet for 0.2 s, so the line is usually ready when the pause is confirmed, about a second after the speech ends; if the speaker goes on, that result is thrown away. Whisper is also given the previous line as context. Speech and pauses are detected with [Silero VAD](https://github.com/snakers4/silero-vad), a small neural network that tells voices apart from music, noise and silence, so pauses are found under background music too and Whisper isn't run on sounds that aren't speech. Its model (under 1 MB) is downloaded on first use to `~/Library/Application Support/yap/vad`. With `--vad energy`, or if the model can't be downloaded, pauses are detected by loudness compared with the background level of the last 20 seconds instead. Speech that runs on without any pause is split at its least speech-like moment after 10 seconds.
 
 #### Vocabulary files
 
@@ -183,7 +241,16 @@ A vocabulary file lists names and terms to expect, one per line. Blank lines and
 十二宮
 ```
 
-With `--engine whisper`, the list is passed to the model as a prompt, which steers it toward these spellings. This fixes most misheard character names and invented terms. A longer list adds a little time to each update, so keep it to the terms that actually come out wrong. [`seiya.txt`](seiya.txt) is an example.
+With `--engine whisper`, the list is passed to the model as a prompt, which steers it toward these spellings. This fixes most misheard character names and invented terms. The list costs time on every line, because Whisper reads each prompt token as an extra decoding step: measured on four drama clips, final lines appeared a median 1.05 s after speech ended without a list, 1.8 s with `seiya.txt` (62 tokens) and 2.4 s with a 160-token list. Keep it to the terms that actually come out wrong, most important first: only the first 160 tokens' worth of whole terms is used, and yap says so when terms are left out. [`seiya.txt`](seiya.txt) is an example.
+
+A term can carry its reading after `=`, for names the dictionary reads wrong:
+
+```
+一輝=かずき
+円=まどか
+```
+
+Only the term goes to Whisper. The reading is pinned: `--reading` reads the term that way, `--correct` accepts a fix to it by that sound (Whisper's 和樹 → 一輝), and with `--translator llm` or `--correct` the LLM gets the whole list, with readings, as names and terms that may come up.
 
 #### Translation
 
@@ -194,13 +261,42 @@ With `--engine whisper`, `--translate <language>` translates each finished line 
 - **SRT/VTT:** the translation is a second line in each cue. **JSON:** a `translation` field.
 - **Quality:** good for everyday sentences, weaker on character names and nuanced lines.
 
+**LLM translation.** `--translator llm` sends each finished line to a chat model instead: GPT-6 Luna through [OpenCode Go](https://opencode.ai) by default, about 2 s per line. `OPENCODE_MODEL=glm-5.3-flash` answers sooner (about 1.4 s) and has a larger Go allowance, but reads names and context readings less reliably (see [Readings](#readings)). Each request includes the previous four lines and their translations, and the model is told that the text comes from speech recognition. It therefore keeps track of who is speaking and what is being discussed, and it can make sense of a sentence that Whisper split across cues (すみ / ません comes out as 不好意思, not 住 / 没有). The lines leave your Mac, so use it only for audio you're comfortable sending to OpenCode.
+
+- **Setup:** put your key from the [OpenCode console](https://opencode.ai/console) in a `.env` file in the directory you run yap from, or in `~/.config/yap/.env`. Shell variables override the file.
+
+  ```
+  OPENCODE_API_KEY=oc_sk_…
+  # Optional, with their defaults:
+  OPENCODE_MODEL=gpt-6-luna
+  OPENCODE_BASE_URL=https://opencode.ai/inference/go/openai/v1   # Zen credits: https://opencode.ai/inference/openai/v1
+  OPENCODE_REASONING_EFFORT=low                                  # "default" leaves thinking to the model
+  ```
+
+- **Startup check:** a test request goes out at startup. If the key is missing or rejected, yap says why and captions without translating.
+- **Fallback:** if Apple's languages are installed too, a line that the LLM request fails on (network, timeout after 20 s) gets Apple's translation instead. yap reports the first failure on stderr.
+
+#### Correcting misheard words
+
+Whisper often writes the right sound in the wrong kanji: 構成 for 更生, 公地所 for 拘置所, 借り立てた for 駆り立てた. With `--correct`, the LLM (set up as for `--translator llm` above) gets each final line with the four before it and fixes such words from context. It also gets what Apple's transcriber heard for the same audio (the grey text on the terminal) when that differs. The two recognizers often write the same sound in different kanji, and where Apple's version fits better, the LLM takes it: in a test passage, Whisper's 公地所 became Apple's 拘置所 in 3 runs of 3. This needs the preview, which is on by default (not `--no-preview`). With `--translate`, the same request also translates the corrected line, so it adds no extra wait.
+
+- **Only homophones:** a correction is kept only if it reads exactly the same in hiragana as what Whisper heard. Without that check, the model sometimes "fixed" a correct word into a plausible wrong one that differs by one sound (公正 → 公平). As a result, words Whisper heard as a different sound (パオハラ for パワハラ), or a line split across cues (すみ / ません), stay as they are.
+- **Text output:** the line is printed as heard, and the corrected line appears in green under it with ✎, followed by the reading and the translation. **SRT, VTT, JSON:** the corrected text replaces the heard text.
+- **Context only looks back:** the model sees earlier lines, not later ones, so an error in the first line of a topic often stays (公正主義, before anything says the topic is rehabilitation). A `--vocabulary` file fixes such terms in Whisper itself, and the LLM gets its terms too.
+- **Fixes carry over:** each fix (構成 → 更生) is remembered for the session and sent with every request, so the same sound is fixed again after the line has left the four lines of context.
+- **Reviewing:** `YAP_DEBUG_FILTERS=1` logs every correction kept and every one refused, with the line before and after and what Apple heard.
+
 #### Readings
 
-With `--engine whisper`, `--reading` shows each final line again in hiragana, for example 「経緯をご説明して」 as 「けいいをごせつめいして」. The reading comes from macOS's own Japanese dictionary, with no download. Only lines with kanji get one.
+With `--engine whisper`, `--reading` shows each final line again in hiragana, for example 「経緯をご説明して」 as 「けいいをごせつめいして」. Only lines with kanji get one.
 
-- **Text output:** the reading is printed in yellow under the line once it ends, above the translation when `--translate` is used.
-- **SRT/VTT:** the reading is a line below the text in each cue. **JSON:** a `reading` field.
-- **Accuracy:** names and words with several readings can come out wrong: 一輝 (かずき) as いっき, 派遣の方 (かた) as ほう. A misheard word gets the reading of what was misheard.
+- **Where it comes from:** with `--translator llm` or `--correct`, the LLM reads the line in the same request, so it adds no extra request or wait. Otherwise the reading comes from macOS's own Japanese dictionary, with no download.
+- **The dictionary** gets names, counters and words read by context wrong: 1日 as 1か, 4文目 as 4あやめ, 人気のない as にんきのない, 派遣の方 as ほう. On [`Tests/reading_golden.txt`](Tests/reading_golden.txt) (35 such cases) it gets 17 right.
+- **The LLM** gets the dictionary's reading of each kanji word and changes only the ones that are wrong in context. It got 33–34 of the 35 right with gpt-6-luna, the default, and 29–34 with glm-5.3-flash (it varies from run to run). On 80 sentences of a novel it fixed names, ages and context readings (正道 まさみち, 十八歳 じゅうはっさい, 他に ほかに) and made one or two mistakes of its own with glm-5.3-flash, none with gpt-6-luna. Its reading has to fit the line: only the kanji (and the digits next to them) may change. If it doesn't fit, the dictionary's reading is shown (`YAP_DEBUG_FILTERS=1` logs each case).
+- **Consistency:** a two-kanji word (usually a name) that the LLM read differently from the dictionary is remembered for the rest of the session and sent with each request, so it reads the same every time, even after it has left the four lines of context. Pin a name in the [vocabulary file](#vocabulary-files) to fix it from the start.
+- **Text output:** the reading is printed in yellow under the line once it ends, above the translation when `--translate` is used. When the LLM reads the line, the reading appears with the translation, about a second later.
+- **VTT:** the reading is ruby above the kanji (`<ruby>天気<rt>てんき</rt></ruby>`), so a cue with a translation keeps to two lines. **SRT**, which has no ruby, puts the reading on a line below the text. **JSON:** a `reading` field.
+- A misheard word gets the reading of what was misheard, unless `--correct` fixes it.
 
 #### Testing on a recording
 
@@ -238,6 +334,12 @@ yap listen -l ja-JP --engine whisper --srt > captions.srt
 # Japanese captions with English translations, and bilingual subtitles
 yap listen -l ja-JP --engine whisper --translate en
 yap listen -l ja-JP --engine whisper --translate zh-Hans --srt > captions.srt
+
+# The same with an LLM translator (key in .env)
+yap listen -l ja-JP --engine whisper --translate zh-Hans --translator llm
+
+# Fix misheard words with the LLM, without translating
+yap listen -l ja-JP --engine whisper --correct --srt > captions.srt
 ```
 
 ### Listen and Dictate
@@ -327,6 +429,39 @@ With only the Command Line Tools installed (no Xcode), SwiftPM doesn't find the 
 swift test -Xswiftc -plugin-path -Xswiftc /Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing
 ```
 
+#### Measuring caption latency
+
+With `YAP_DEBUG_TIMING=1`, `yap listen --engine whisper` reports on stderr how long each final line took after its speech ended, split into waiting for the pause and Whisper's decode (with any temperature fallbacks), and a summary at the end:
+
+```bash
+YAP_DEBUG_TIMING=1 yap listen -l ja-JP --engine whisper --input clip.wav --srt > /dev/null
+```
+
+#### Finding out why a line is missing
+
+With `YAP_DEBUG_FILTERS=1`, yap reports on stderr every Whisper line it drops and why (low confidence, a loop, a hallucination, a near-duplicate of a recent line), every final decode that heard no words, and every time Apple's transcriber supplied the text instead. Decodes that didn't become lines (tentative text, a speculative decode thrown away because the speaker went on) aren't reported:
+
+```bash
+YAP_DEBUG_FILTERS=1 yap listen -l ja-JP --engine whisper --vocabulary seiya.txt --translate en 2> filters.log
+```
+
+If a check drops lines it shouldn't, turn it off with `--no-filter`: `hallucination`, `confidence`, `compression`, `repetition`, `vocabulary`, `duplicate`, or `all`. Repeat it to turn off several. With every check off you'll see what they catch: on anime with music, Whisper's loops and invented lines.
+
+#### Checking readings
+
+`yap reading` (not listed in the help) reads lines of Japanese as `--reading` does, without audio:
+
+```bash
+# Score the hard cases: each line is text<TAB>expected reading
+yap reading Tests/reading_golden.txt            # the dictionary
+yap reading Tests/reading_golden.txt --llm      # the LLM, one request per line (OPENCODE_MODEL picks the model)
+
+# Diff readings over a corpus before and after a change (Tests/readings.txt is read for its originals)
+yap reading Tests/readings.txt --llm --vocabulary names.txt > after.txt
+```
+
+Read the diff by eye, not only the score: on the golden cases alone, a prompt without the dictionary's readings scored best, but on the corpus it misread about 17 ordinary words (罪 つい, 執務室 しむしつ). `swift test` also compares the dictionary's readings of the whole corpus with [`Tests/reading_snapshot.txt`](Tests/reading_snapshot.txt). It caught a change that turned 〇 into りんぐ. After an intended change, regenerate the snapshot with `YAP_UPDATE_SNAPSHOT=1 swift test --filter CorpusReadingTests` and review its diff.
+
 #### Measuring caption accuracy
 
 [scripts/caption_cer.py](scripts/caption_cer.py) plays clips through `yap listen --input` and scores the captions against a video's subtitles by character error rate (CER). Cut the clips from the video first, noting where each starts and ends:
@@ -344,7 +479,7 @@ scripts/caption_cer.py --reference episode.srt \
     --repeat 2
 ```
 
-It prints a table of substitutions, deletions, insertions and CER per run, and saves each run's captions and a list of its errors (`…[reference → heard]…`) in `results/` next to the reference. `--no-run` rescores saved captions without running yap again.
+It prints a table of substitutions, deletions, insertions and CER per run, and saves each run's captions and a list of its errors (`…[reference → heard]…`) in `results/` next to the reference. `--no-run` rescores saved captions without running yap again. A configuration can't include `--reading` or `--translate`, whose extra lines would be scored as errors.
 
 Before comparing, speaker names and sound descriptions in （…）, cues marked （外国語）, repeated cues, punctuation and spaces are removed. TV captions shorten speech, and a word written in kana in one text and kanji in the other (しかた / 仕方) counts as an error, so no configuration scores 0%. The numbers are for comparing configurations with each other.
 
