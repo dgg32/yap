@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Scores how `ApplePreview.settle` cuts Apple's live text, from logs written with YAP_DEBUG_SETTLE.
+"""Scores how `PreviewText.settle` cuts Apple's live text, from logs written with YAP_DEBUG_SETTLE.
 
     YAP_DEBUG_SETTLE=ep01.jsonl yap listen -l ja-JP --engine whisper --input ep01.wav --input-speed 2
     scripts/settle_replay.py ep01.jsonl ep02.jsonl …
@@ -49,7 +49,7 @@ def has_japanese(text):
 
 
 def words_after(runs, time):
-    """`ApplePreview.words(in:after:)`: the runs mostly after `time`."""
+    """`PreviewText.words(in:after:)`: the runs mostly after `time`."""
     result = ""
     for text, start, end in runs:
         if start >= 0:
@@ -61,7 +61,7 @@ def words_after(runs, time):
 
 
 def cut_index(chars, fraction):
-    """`ApplePreview.cutIndex(in:at:)`."""
+    """`PreviewText.cutIndex(in:at:)`."""
     estimate = math.floor(len(chars) * fraction + 0.5)
     window = range(max(0, estimate - 8), min(len(chars), estimate + 8))
     snapped = [i + 1 for i in window if is_punctuation(chars[i]) and not chars[i].isspace()]
@@ -70,7 +70,7 @@ def cut_index(chars, fraction):
 
 
 class Preview:
-    """`ApplePreview`'s state, with the volatile cut made by `method`."""
+    """`PreviewText`'s state, with the volatile cut made by `method`."""
 
     def __init__(self, method):
         self.method = method

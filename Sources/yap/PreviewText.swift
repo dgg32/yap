@@ -1,0 +1,162 @@
+import CoreMedia
+import Foundation
+import Speech
+
+// MARK: - PreviewText
+
+/// The text of Apple's transcriber in `ApplePreview`, and where Whisper's final lines cut it. A value
+/// with no transcriber, so it can be tested on results made up in a test.
+struct PreviewText {
+    /// Final results not yet fully covered by Whisper lines. Each has a time for every word.
+    private(set) var finals: [AttributedString] = []
+    /// The latest volatile result: one time range for its whole text.
+    private(set) var volatile = AttributedString()
+    /// Characters at the start of `volatile` that final Whisper text already replaced.
+    private(set) var volatileConsumed = 0
+    private var volatileStart = 0.0
+
+    /// Takes in a result from Apple's transcriber.
+    mutating func update(_ text: AttributedString, isFinal: Bool) {
+        if isFinal {
+            finals.append(text)
+            volatile = AttributedString()
+            volatileConsumed = 0
+        } else {
+            // A volatile result with a new start time follows a final result and starts fresh
+            let start = text.runs.compactMap(\.audioTimeRange).first?.start.seconds ?? 0
+            if start != volatileStart { volatileConsumed = 0 }
+            volatileStart = start
+            volatile = text
+        }
+    }
+
+    /// Recognized text for audio after `time` seconds.
+    func text(after time: Double) -> String {
+        let text = finals.map { Self.words(in: $0, after: time) }.joined()
+            + String(volatile.characters).dropFirst(volatileConsumed)
+        return String(text.drop { Self.isPunctuation($0) })
+    }
+
+    /// Hides the preview words for audio between `start` and `end`, which Whisper turned into `whisperText`.
+    /// Returns the preview's text for that audio (`heard`), and the same text as `fallback` when
+    /// Whisper's text is missing most of it.
+    ///
+    /// Final Apple results have per-character times, so they're cut by time. Volatile results carry a
+    /// single time range for the whole text, so the cut is estimated from where `end` falls in that
+    /// range, then moved to where Whisper's last letters appear in Apple's text, and to punctuation.
+    mutating func settle(_ whisperText: String, from start: Double, to end: Double) -> (heard: String, fallback: String?) {
+        do {
+            func letters(_ text: String) -> Int { text.filter { !Self.isPunctuation($0) }.count }
+
+            // Apple's final results for this audio
+            let finalsText = finals.map {
+                String(Self.words(in: $0, after: start).dropLast(Self.words(in: $0, after: end).count))
+            }.joined()
+            finals.removeAll { Self.words(in: $0, after: end).isEmpty }
+
+            // Apple's volatile text for this audio, by time estimate
+            let characters = Array(volatile.characters)
+            // Apple can revise a volatile result to be shorter than what was already consumed
+            volatileConsumed = min(volatileConsumed, characters.count)
+            let ranges = volatile.runs.compactMap(\.audioTimeRange)
+            var estimatedCut = volatileConsumed
+            if let rangeStart = ranges.first?.start.seconds, let rangeEnd = ranges.last?.end.seconds,
+               rangeStart < end {
+                estimatedCut = rangeEnd <= end
+                    ? characters.count
+                    : max(volatileConsumed, Self.cutIndex(in: characters, at: (end - rangeStart) / (rangeEnd - rangeStart)))
+            }
+            let previewText = finalsText + String(characters[volatileConsumed..<estimatedCut])
+            let heard = previewText.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            // Even two characters (はい, そう) are a complete reply, but filler alone (ん, っ) is not
+            let previewLetters = letters(previewText)
+            let previewContent = previewText.filter { !Self.isPunctuation($0) }
+            // A short Whisper line in the wrong script ("Mira, Diego" for 未来永劫) while Apple heard Japanese
+            // is a mishearing. Longer non-Japanese lines are kept: in a meeting someone may really speak English.
+            // Apple must have heard more than a short reply, or an English "OK" would become Apple's 「はい」.
+            let wrongScript = Self.hasJapanese(previewText) && !Self.hasJapanese(whisperText)
+                && letters(whisperText) <= 12 && previewLetters >= 4
+            if previewLetters >= 2, !previewContent.allSatisfy(WhisperFilter.fillerCharacters.contains),
+               letters(whisperText) * 2 < previewLetters || wrongScript {
+                volatileConsumed = estimatedCut
+                return (heard, heard)
+            }
+
+            if estimatedCut == characters.count || estimatedCut == volatileConsumed {
+                volatileConsumed = estimatedCut
+            } else {
+                // Start from the time estimate. Counting Whisper's letters into Apple's text drifts when
+                // the two spell the same words differently (黄金聖闘士, おうごんせいとうし); measured on four
+                // drama clips (scripts/settle_replay.py), the time estimate misses by 1.06 letters on
+                // average against 2.06 for counting.
+                var index = estimatedCut
+                // Better: where Whisper's last few letters also appear in Apple's text nearby (0.82)
+                let tail = Array(whisperText.filter { !Self.isPunctuation($0) }.suffix(3))
+                let lowest = max(volatileConsumed + tail.count, index - 8)
+                let highest = min(characters.count, index + 8)
+                let candidates = lowest <= highest ? Array(lowest...highest) : []
+                if tail.count == 3,
+                   let match = candidates
+                    .filter({ Array(characters[($0 - tail.count)..<$0]) == tail })
+                    .min(by: { abs($0 - index) < abs($1 - index) }) {
+                    index = match
+                }
+                // Then to punctuation close by, where Apple marks the pause that ended Whisper's sentence
+                let nearby = max(volatileConsumed, index - 3)..<min(characters.count, index + 3)
+                if let punctuation = nearby
+                    .filter({ Self.isPunctuation(characters[$0]) && !characters[$0].isWhitespace })
+                    .min(by: { abs($0 + 1 - index) < abs($1 + 1 - index) }) {
+                    index = punctuation + 1
+                }
+                while index < characters.count, Self.isPunctuation(characters[index]) {
+                    index += 1
+                }
+                volatileConsumed = index
+            }
+            return (heard, nil)
+        }
+    }
+
+    /// Index after which `fraction` of `characters` lies, moved to nearby punctuation where pauses usually fall.
+    private static func cutIndex(in characters: [Character], at fraction: Double) -> Int {
+        let estimate = Int((Double(characters.count) * fraction).rounded())
+        let window = max(0, estimate - 8)..<min(characters.count, estimate + 8)
+        let snapped = window
+            .filter { isPunctuation(characters[$0]) && !characters[$0].isWhitespace }
+            .map { $0 + 1 }
+            .min { abs($0 - estimate) < abs($1 - estimate) }
+        return min(snapped ?? estimate, characters.count)
+    }
+
+    /// True when `text` contains Japanese: CJK punctuation, kana (including half-width) or kanji.
+    static func hasJapanese(_ text: String) -> Bool {
+        text.unicodeScalars.contains {
+            switch $0.value {
+            case 0x3000...0x30FF, 0x3400...0x4DBF, 0x4E00...0x9FFF, 0xF900...0xFAFF, 0xFF66...0xFF9F, 0x20000...0x3FFFD:
+                true
+            default:
+                false
+            }
+        }
+    }
+
+    private static func isPunctuation(_ character: Character) -> Bool {
+        character.isPunctuation || character.isWhitespace || character.isSymbol
+    }
+
+    private static func words(in text: AttributedString, after time: Double) -> String {
+        var result = ""
+        for run in text.runs {
+            let piece = String(text[run.range].characters)
+            if let range = run.audioTimeRange {
+                // Keep words that are mostly after the cut
+                if (range.start.seconds + range.end.seconds) / 2 > time { result += piece }
+            } else if !result.isEmpty {
+                // Untimed text (like punctuation) follows the word before it
+                result += piece
+            }
+        }
+        return result
+    }
+}
