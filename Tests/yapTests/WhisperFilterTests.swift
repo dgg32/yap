@@ -84,3 +84,19 @@ import WhisperKit
         #expect(throws: (any Error).self) { try Listen.parse(["--engine", "whisper", "--no-filter", "loudness"]) }
     }
 }
+
+/// BUG.md S1: say which model was loaded, and list the real names when one is mistyped.
+@Suite struct WhisperModelNamingTests {
+    @Test func modelNotDownloadedIsDescribedByNameAndRepository() {
+        #expect(WhisperModelStore.describe(model: "no-such-model", repo: nil) == "no-such-model (argmaxinc/whisperkit-coreml)")
+        #expect(WhisperModelStore.describe(model: "kotoba-whisper-v2.2", repo: "someone/elsewhere").hasSuffix("(someone/elsewhere)"))
+    }
+
+    @Test func unknownModelListsWhatThereIs() {
+        let message = ListenError.unknownWhisperModel("large-v3", repo: "argmaxinc/whisperkit-coreml", available: ["openai_whisper-large-v3", "openai_whisper-small"])
+            .localizedDescription
+        #expect(message.contains("\"large-v3\""))
+        #expect(message.contains("openai_whisper-large-v3, openai_whisper-small"))
+        #expect(message.contains("kotoba-whisper-v2.2"))
+    }
+}

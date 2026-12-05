@@ -539,6 +539,8 @@ enum ListenError: Swift.Error, LocalizedError {
     case noCompatibleAudioFormat
     case unreadableVocabulary(String)
     case unreadableInput(String, reason: String)
+    /// No `--whisper-model` of that name; `available` lists the repository's models when known.
+    case unknownWhisperModel(String, repo: String, available: [String])
 
     // MARK: Internal
 
@@ -552,6 +554,10 @@ enum ListenError: Swift.Error, LocalizedError {
             "Could not read vocabulary file at \(path)."
         case let .unreadableInput(path, reason):
             "Could not read \(path). \(reason)"
+        case let .unknownWhisperModel(model, repo, available):
+            "No Whisper model \"\(model)\" in \(repo)."
+                + (available.isEmpty ? "" : " Models there: \(available.joined(separator: ", ")).")
+                + " Shortcuts: \(WhisperModelStore.shortcuts.keys.sorted().joined(separator: ", "))."
         }
     }
 }

@@ -12,7 +12,7 @@ round 6 fixed what it found, except C6, C8 and C9. Round 9 (2026-11-21) reviewed
 translator and the `--correct` feature; round 10 (the same day) fixed E1, E3, E4, E5 and E8 and
 measured E2. Round 11 (2026-11-28) brought over what the jp-reader project learned about
 Japanese readings (G1–G5). Round 12 (2026-12-05) restructured the output into caption events,
-ran `yap web`'s captioning in-process, fixed A5/R10, A6, J4, A3, S4, S7, C8 and E7, and put the tests in CI. This
+ran `yap web`'s captioning in-process, fixed A5/R10, A6, J4, A3, S4, S7, C8, E7, C6 and S1, and put the tests in CI. This
 file lists what is **still open**, then a one-line record of what was fixed, then what was checked
 and is *not* a bug. The full write-ups of fixed findings, with their measurements, are in git
 history (`git log -p BUG.md`).
@@ -29,7 +29,6 @@ Nothing High is open.
 | ID | Severity | Area | One line |
 |---|---|---|---|
 | [E6](#e6) | Medium | Testing | The read-aloud fixture can't be reproduced: it needs a prototype flag that no longer exists |
-| [C6](#c6) | Medium | Latency | `--no-preview` on a terminal still re-decodes the whole pending buffer every tick (+37 % CPU) |
 | [L9](#l9) | Medium | Quality | Reported: long lines occasionally go missing. Not reproduced yet |
 | [L2](#l2) | Low | Latency | Speech with no pause gets no final text for 10 s |
 | [R7](#r7) | Low | Output | With `--reading` and `--translate`, an SRT cue has three lines; many players show two |
@@ -37,7 +36,6 @@ Nothing High is open.
 | [R12](#r12) | Low | Quality · VAD | With `--vad energy`, dialogue quieter than 2× the music bed isn't detected (old N1/N2) |
 | [R13](#r13) | Low | Output | Whisper's timestamps for a very short utterance are short: a 0.4 s 「はい」 becomes a 0.2 s cue |
 | [B4](#b4) | Low | Translation | The translation source language always comes from `--locale` |
-| [S1](#s1) | Low | Suggestion | Show which model was resolved; make the "No models found" error friendlier |
 | [C9](#c9) | Low | Output | A space is only inserted between two ASCII pieces of a line |
 
 <a id="e6"></a>
@@ -57,30 +55,6 @@ but it can't be re-measured, and it doesn't measure the current code.
 
 Fix: re-run the passages with the current `yap` and replace the sections, so the fixture is a
 baseline again.
-
-<a id="c6"></a>
-### C6 — Medium: `--no-preview` on a terminal still re-decodes the whole pending buffer
-
-L1 was fixed by `oncePerUtterance = preview != nil || !live`, which covers the preview and every
-non-live output (SRT, VTT, JSON, piped text). The one case left is `--no-preview` on a terminal,
-where `preview == nil` and `live` is true — there, Whisper's own tentative text is the only live
-feedback, so the loop falls through to `transcribe(samples)` with the **whole** pending buffer on
-every pass.
-
-Measured on a 30 s clip through a pty:
-
-```
-with the preview : 10.5 s user
---no-preview     : 14.4 s user   (+37 %)
-```
-
-Round 1's "8.7× amplification" was about audio-seconds re-decoded, not CPU; the CPU cost is
-dominated by the encoder on the GPU, so +37 % is the honest number. It still grows with the
-length of the pending utterance.
-
-Fix: cap what is re-decoded for the tentative text (decode only the newest window, or keep the
-last decode's text and refresh it on a timer), or make `--no-preview` fall back to the
-non-live schedule and update the terminal text less often.
 
 <a id="c9"></a>
 ### C9 — Low: a space is only inserted between two ASCII pieces of a line
@@ -173,22 +147,14 @@ extending to the next cue's start, up to ~1 s) would fix it.
 That's consistent, because Whisper is told the same language, but there's no way to translate
 from a language other than the one being recognised. Fine until someone asks for it.
 
-<a id="s1"></a>
-### S1 — Low: model naming
-
-In `argmaxinc/whisperkit-coreml`, `openai_whisper-large-v3_turbo` is the *full* 32-layer
-decoder, while the default `openai_whisper-large-v3-v20240930` is turbo (4 layers; see
-[Withdrawn](#withdrawn)). Printing the resolved variant and its decoder depth at start-up would
-prevent the confusion. A mistyped `--whisper-model` gives WhisperKit's raw
-`No models found matching "*openai*bogus-model/*" in Repo(…)`, which is readable but could list
-the shortcuts instead.
-
 ---
 
 ## Fixed
 
 | ID | Round | Was | Fix |
 |---|---|---|---|
+| C6 | 12 | With `--no-preview` on a terminal, Whisper decoded the whole pending audio every 0.3 s for its live text, and its final lines came from those decodes | Final lines follow the same schedule as every other mode (each utterance decoded once, at its pause). Whisper's live text is a separate decode at most once a second, plus the speculative decode at a pause, which comes free. On a 30 s anime clip through a pty, CPU went from 7.7 s to 5.8 s (with the preview: 4.3 s), so `--no-preview`'s extra cost went from +78% to +35%. |
+| S1 | 12 | Nothing said which model was loaded (variant names don't say which are turbo), and a mistyped `--whisper-model` gave WhisperKit's `No models found matching "*openai*…/*"` | yap prints `Whisper model: openai_whisper-large-v3-v20240930 (argmaxinc/whisperkit-coreml, 4-layer decoder)` at start-up, the depth read from the model's `config.json`. A mistyped name lists the models in the default repository and the shortcuts. |
 | S7 | 12 | CI didn't run the tests, and `ApplePreview.settle` had none because it needs a live `SpeechAnalyzer` | `.github/workflows/Test.yml` builds and tests every push on macOS 26. The text and the cut logic moved into `PreviewText`, a value without a transcriber; `PreviewTextTests` feed it made-up timed results (cut by time, different spellings, finals, fallbacks, revisions). A replay of an anime clip with `scripts/settle_replay.py` shows the same cuts as before. |
 | C8 | 12 | `MCP_Command` reported a hard-coded `1.0.0` | `Yap.version`, also shown by `yap --version`. The Release workflow refuses a tag that doesn't match it. |
 | E7 | 12 | `topic.log`, output of the abandoned `--topic` prototype, was committed at the repository root | Deleted. |

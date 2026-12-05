@@ -112,6 +112,7 @@ extension Listen {
         }
 
         nonisolated(unsafe) let whisper = try await WhisperModelStore.loaded(model: whisperModel, repo: whisperRepo)
+        control.notify("Whisper model: \(WhisperModelStore.describe(model: whisperModel, repo: whisperRepo))")
         if let translatorSetup, let made = await translatorSetup.value {
             output.translator = made
             Task {
@@ -258,8 +259,14 @@ extension Listen {
             output.add(text, start: start, end: end)
         }
 
-        // Transcribe each utterance once, unless Whisper's own tentative text is the only live feedback
-        let oncePerUtterance = preview != nil || !live
+        // Each utterance is transcribed once, at its pause, whatever the output. Without Apple's
+        // transcriber, live text shows Whisper's own tentative text: the pending audio decoded again,
+        // at most once a second (BUG.md C6: re-decoding it every 0.3 s cost +78% CPU).
+        let showsWhisperTentative = preview == nil && live
+        var lastTentativeDecode = ContinuousClock.now - .seconds(1)
+        func tentativeText(_ segments: [TranscriptionSegment]) -> String {
+            segments.map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }.joined()
+        }
         var analyzedUpTo = 0
         /// End of the last speech that was finalized, to tell when the speaker has gone quiet.
         var lastSpeechEnd = 0
@@ -332,6 +339,8 @@ extension Listen {
                     DebugFilters.report(decodeNotes)
                 }
                 speculative = nil
+                // Whisper's tentative text for this audio goes before its final lines are shown
+                output.whisperTentative = ""
                 for segment in segments {
                     try await emitFinal(segment, offset: offset, audio: utterance)
                 }
@@ -354,23 +363,37 @@ extension Listen {
                 let utterance = Array(samples[..<min(samples.count, silence - offset + padding)])
                 let segments = try await transcribe(utterance)
                 speculative = (silence, utterance.count, segments, decodeNotes)
+                if showsWhisperTentative {
+                    output.whisperTentative = tentativeText(segments)
+                    output.render()
+                }
                 // Check again soon: the pause may be confirmed by now
                 lastDecodedEnd = end - Int(sampleRate * 0.2)
                 continue
             }
 
             let duration = Double(samples.count) / sampleRate
-            if oncePerUtterance, !finished {
+            if !finished {
                 // Without a pause (e.g. over loud music), split long speech at its quietest moment,
                 // well inside Whisper's 30 s window
                 lastDecodedEnd = end - Int(sampleRate * 0.2)
-                guard duration >= 10 else { continue }
+                guard duration >= 10 else {
+                    if showsWhisperTentative, ContinuousClock.now - lastTentativeDecode >= .seconds(1) {
+                        let notes = decodeNotes
+                        output.whisperTentative = tentativeText(try await transcribe(samples))
+                        decodeNotes = notes
+                        lastTentativeDecode = .now
+                        output.render()
+                    }
+                    continue
+                }
                 let split = activity.quietestPoint(
                     in: (offset + Int(sampleRate * 4))..<min(end - Int(sampleRate * 1), offset + Int(sampleRate * 25))
                 ) - offset
                 let chunk = Array(samples[..<split])
                 let segments = try await transcribe(chunk)
                 DebugFilters.report(decodeNotes)
+                output.whisperTentative = ""
                 for segment in segments {
                     try await emitFinal(segment, offset: offset, audio: chunk)
                 }
@@ -382,38 +405,17 @@ extension Listen {
                 continue
             }
 
+            // The audio has ended: what's left is the last utterance
             let segments = try await transcribe(samples)
-            // Without a pause, settle everything only at the end or before Whisper's 30 s window fills up;
-            // otherwise earlier segments are settled once Whisper starts a new one.
-            let settled = finished || duration >= 25
-            let finalCount = settled ? segments.count : max(0, segments.count - 1)
-            // Until settled, this decode is re-done on the next pass
-            if settled { DebugFilters.report(decodeNotes) }
-
-            for segment in segments.prefix(finalCount) {
+            DebugFilters.report(decodeNotes)
+            output.whisperTentative = ""
+            for segment in segments {
                 try await emitFinal(segment, offset: offset, audio: samples)
             }
-
-            if settled {
-                audio.drop(upTo: end)
-                output.whisperTentative = ""
-                lastSpeechEnd = end
-                await output.commit(upTo: Double(end) / sampleRate, endsLine: finished)
-            } else {
-                output.whisperTentative = segments.dropFirst(finalCount)
-                    .map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
-                    .joined()
-                if finalCount > 0 {
-                    let committedEnd = min(offset + Int(Double(segments[finalCount - 1].end) * sampleRate), end)
-                    audio.drop(upTo: committedEnd)
-                    lastSpeechEnd = committedEnd
-                    await output.commit(upTo: Double(committedEnd) / sampleRate, endsLine: false)
-                } else {
-                    output.render()
-                }
-            }
-
-            if finished { break }
+            audio.drop(upTo: end)
+            lastSpeechEnd = end
+            await output.commit(upTo: Double(end) / sampleRate, endsLine: true)
+            break
         }
 
         preview?.stop()
@@ -822,6 +824,22 @@ enum WhisperModelStore {
     /// and most changes don't need a different model, so the next capture can use it again.
     @MainActor private static var current: (key: String, whisper: WhisperKit)?
 
+    /// The model `model` and `repo` name, as "variant (repository, n-layer decoder)". Variant names don't
+    /// say which models are turbo: openai_whisper-large-v3_turbo is the full 32-layer decoder, while the
+    /// default openai_whisper-large-v3-v20240930 is turbo, with 4.
+    static func describe(model: String, repo: String?) -> String {
+        let shortcut = shortcuts[model]
+        let variant = shortcut?.variant ?? model
+        let repo = repo ?? shortcut?.repo ?? defaultRepo
+        var details = [repo]
+        if let data = try? Data(contentsOf: localFolder(variant: variant, repo: repo).appending(path: "config.json")),
+           let config = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let layers = config["decoder_layers"] as? Int {
+            details.append("\(layers)-layer decoder")
+        }
+        return "\(variant) (\(details.joined(separator: ", ")))"
+    }
+
     /// `load(model:repo:)`, or the model already loaded if it's the same one.
     @MainActor static func loaded(model: String, repo: String?) async throws -> WhisperKit {
         let key = "\(repo ?? "")|\(model)"
@@ -859,12 +877,20 @@ enum WhisperModelStore {
                     let callAsFunction: (Double) -> Void
                 }
                 let reportProgress = ReportProgress(callAsFunction: progressCallback)
-                downloaded = try await WhisperKit.download(
-                    variant: variant,
-                    downloadBase: downloadBase,
-                    from: repo
-                ) { progress in
-                    reportProgress.callAsFunction(progress.fractionCompleted)
+                do {
+                    downloaded = try await WhisperKit.download(
+                        variant: variant,
+                        downloadBase: downloadBase,
+                        from: repo
+                    ) { progress in
+                        reportProgress.callAsFunction(progress.fractionCompleted)
+                    }
+                } catch WhisperError.modelsUnavailable(let message) where message.hasPrefix("No models found") {
+                    // WhisperKit's message is the file pattern it searched for; list what there is instead
+                    let available = repo == defaultRepo
+                        ? ((try? await WhisperKit.fetchAvailableModels(from: repo)) ?? []).sorted()
+                        : []
+                    throw ListenError.unknownWhisperModel(model, repo: repo, available: available)
                 }
             }
             if let downloaded { folder = downloaded }
