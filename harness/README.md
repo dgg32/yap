@@ -3,7 +3,8 @@
 Standalone reproductions for the findings in [`../BUG.md`](../BUG.md).
 
 The Swift Testing suite in `../Tests/yapTests/` now covers the filters, the voice-activity
-detector and the caption splitting, so only the pieces that cannot be reached from a test
+detector and the caption splitting, and `../scripts/settle_replay.py` replays the preview/final alignment (J4)
+from logs, so only the pieces that cannot be reached from a test
 target live here: the preview/final alignment (`ApplePreview` has a private initialiser and
 needs a live `SpeechAnalyzer`), the decode schedule, the tokenizer measurement, and the
 `NLTokenizer` checks.
@@ -13,7 +14,7 @@ Each directory holds a `main.swift` that copies the relevant algorithm **verbati
 Microphone / Screen Recording permissions and without downloading the Whisper model.
 
 ```bash
-for d in settle decode nl nl2; do
+for d in decode nl nl2; do
   (cd "$d" && swiftc -O main.swift -o "/tmp/yap-$d" && "/tmp/yap-$d")
 done
 python3 tokens/tokens.py   # needs the cached Whisper tokenizer
@@ -21,7 +22,6 @@ python3 tokens/tokens.py   # needs the cached Whisper tokenizer
 
 | Directory | Question | Relevant findings |
 |---|---|---|
-| `settle/` | How far does the preview/final alignment drift when the two engines pick different orthography? | J4 |
 | `decode/` | How much audio does Whisper decode during a session? | L1 |
 | `tokens/` | How many decoder tokens does Japanese need compared to English? | L5 |
 | `nl/` | Does `NLTokenizer` split Japanese into sentences and words? | verified **not** a bug |

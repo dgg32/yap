@@ -107,6 +107,13 @@ enum DebugFilters {
         FileHandle.standardError.write(Data("[filter] Apple's text used, Whisper had \(whisper): \(previewText)\n".utf8))
     }
 
+    /// A line nearly the same as a recent one, kept because Whisper heard it again without the previous
+    /// line as its prompt.
+    static func keptRepeat(_ text: String, heardAgain: String) {
+        guard isEnabled else { return }
+        FileHandle.standardError.write(Data("[filter] kept a repeated line, heard again as 「\(heardAgain)」 without the previous line: \(text)\n".utf8))
+    }
+
     /// A line the LLM corrected (--correct).
     static func corrected(_ heard: String, to corrected: String, otherHearing: String = "") {
         guard isEnabled else { return }
@@ -124,5 +131,42 @@ enum DebugFilters {
     static func readingRejected(_ line: String, _ reading: String) {
         guard isEnabled else { return }
         FileHandle.standardError.write(Data("[filter] reading rejected (doesn't fit the line): 「\(line)」 → 「\(reading)」\n".utf8))
+    }
+}
+
+// MARK: - DebugSettle
+
+/// With `YAP_DEBUG_SETTLE=<file>`, records in that file, one JSON object per line and in order, each
+/// result of Apple's transcriber (`apple`) and each time a Whisper line settled the preview text
+/// (`settle`). `scripts/settle_replay.py` scores the cuts against the times in Apple's final results
+/// and replays the log with other ways of cutting.
+enum DebugSettle {
+    private static let lock = NSLock()
+    private static let file: FileHandle? = {
+        guard let path = ProcessInfo.processInfo.environment["YAP_DEBUG_SETTLE"], !path.isEmpty,
+              FileManager.default.createFile(atPath: path, contents: nil) else { return nil }
+        return FileHandle(forWritingAtPath: path)
+    }()
+
+    static var isEnabled: Bool { file != nil }
+
+    static func apple(_ text: AttributedString, isFinal: Bool) {
+        guard isEnabled else { return }
+        let runs = text.runs.map { run -> [Any] in
+            let range = run.audioTimeRange
+            return [String(text[run.range].characters), range?.start.seconds ?? -1, range?.end.seconds ?? -1]
+        }
+        write(["type": "apple", "final": isFinal, "runs": runs])
+    }
+
+    static func settle(_ record: [String: Any]) {
+        guard isEnabled else { return }
+        write(record.merging(["type": "settle"]) { old, _ in old })
+    }
+
+    private static func write(_ object: [String: Any]) {
+        guard let file, var data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else { return }
+        data.append(0x0A)
+        lock.withLock { file.write(data) }
     }
 }

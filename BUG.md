@@ -12,7 +12,7 @@ round 6 fixed what it found, except C6, C8 and C9. Round 9 (2026-11-21) reviewed
 translator and the `--correct` feature; round 10 (the same day) fixed E1, E3, E4, E5 and E8 and
 measured E2. Round 11 (2026-11-28) brought over what the jp-reader project learned about
 Japanese readings (G1–G5). Round 12 (2026-12-05) restructured the output into caption events,
-ran `yap web`'s captioning in-process and fixed A5/R10 and A6. This
+ran `yap web`'s captioning in-process and fixed A5/R10, A6, J4 and A3. This
 file lists what is **still open**, then a one-line record of what was fixed, then what was checked
 and is *not* a bug. The full write-ups of fixed findings, with their measurements, are in git
 history (`git log -p BUG.md`).
@@ -31,8 +31,6 @@ Nothing High is open.
 | [E6](#e6) | Medium | Testing | The read-aloud fixture can't be reproduced: it needs a prototype flag that no longer exists |
 | [E7](#e7) | Low | Hygiene | `topic.log`, the output of an abandoned prototype, is committed at the repository root |
 | [C6](#c6) | Medium | Latency | `--no-preview` on a terminal still re-decodes the whole pending buffer every tick (+37 % CPU) |
-| [A3](#a3) | Medium | Quality · filters | A line said twice in a row is dropped as a Whisper loop |
-| [J4](#j4) | Medium | Quality · alignment | Volatile preview text is still cut by counting characters; kanji vs kana can shift the cut |
 | [S4](#s4) | Medium | Quality · filters | The filters can't be turned off, and the confidence thresholds are tuned for English |
 | [L9](#l9) | Medium | Quality | Reported: long lines occasionally go missing. Not reproduced yet |
 | [L2](#l2) | Low | Latency | Speech with no pause gets no final text for 10 s |
@@ -117,33 +115,6 @@ if let last = open.last, let first = text.first, last.isASCII, first.isASCII,
 The `isASCII` guard is right for Japanese (no space between 「。」 and the next word), but it also
 means a line ending in a non-ASCII punctuation mark gets no space before an English word:
 "…" + "Hello" becomes "…Hello".
-
-<a id="a3"></a>
-### A3 — Medium: a line said twice in a row is dropped
-
-Whisper is prompted with the previous line, which is the right idea but also nudges it to repeat
-that line. `isNearDuplicate` (bigram overlap ≥ 0.8, length ratio ≥ 0.8, compared against the
-last 3 finals) then drops the repeat as a loop. So a character who says the same thing twice in
-a row, which is common in anime, gets one caption instead of two.
-
-Worth a regression test first: feed the same utterance twice, separated by a pause, and check
-that both appear. One possible fix is to treat a near-duplicate as a loop only when it comes from
-the *same* audio (overlapping time ranges), not from a later utterance.
-
-<a id="j4"></a>
-### J4 — Medium: volatile preview text is still cut by counting characters
-
-`ApplePreview.settle` cuts Apple's *final* results by time, but *volatile* results only have one
-time range for the whole text, so the cut is found by counting Whisper's characters into it.
-Apple and Whisper spell the same words with different lengths (黄金聖闘士 vs おうごんせいとうし),
-which was measured at ±5 characters of drift in round 1 (`harness/settle/`).
-
-Since then, the cut snaps to punctuation within ±3 characters and to a match of Whisper's last
-3 characters within ±4. That handles the common case, but drift beyond the window still
-swallows a few characters (positive drift) or repeats them on the next line (negative drift).
-Not re-measured since the tail match was added. To fix it properly, prefer the time-based
-estimate `settle` already computes (`estimatedCut`) and use character counting only to refine
-it.
 
 <a id="s4"></a>
 ### S4 — Medium: the filters aren't configurable
@@ -243,7 +214,7 @@ the shortcuts instead.
 ### S7 — Low: tests in CI
 
 `Tests/yapTests/` has 38 tests in 7 suites, all passing. But `.github/workflows/Release.yml`
-only builds on tags and doesn't run them. `ApplePreview.settle`, where J4 lives, has no tests
+only builds on tags and doesn't run them. `ApplePreview.settle`, where J4 lived, has no unit tests (`scripts/settle_replay.py` scores it from logs)
 because it needs a live `SpeechAnalyzer`. Extracting its cut logic into a pure function would
 make it testable.
 
@@ -253,6 +224,8 @@ make it testable.
 
 | ID | Round | Was | Fix |
 |---|---|---|---|
+| J4 | 12 | Apple's live (volatile) text was cut by counting Whisper's letters into it, which drifts when the two spell the same words differently (黄金聖闘士, おうごんせいとうし); the time estimate was only used when counting couldn't be | The cut starts from the time estimate, moves to where Whisper's last 3 letters also appear in Apple's text within 8 characters, then snaps to punctuation. Measured with `YAP_DEBUG_SETTLE` logs of four 3-minute drama clips and `scripts/settle_replay.py`, which takes the true cut from the per-character times of Apple's later final results: within a letter on 87 % of 87 cuts (was 77 %), mean error 0.82 letters (was 2.06). A volatile result's single time range starts at the start of the stretch, before the speech, and includes pauses, so the time estimate alone is not enough (79 %, 1.06). `harness/settle/`, which copied the old code, is gone. |
+| A3 | 12 | A line said twice in a row was dropped as a Whisper loop (`isNearDuplicate` against the last 3 lines) | A near-duplicate's audio is decoded again without the previous line as the prompt. If Whisper hears it again, the speaker said it again and it's kept; if not, the prompt made Whisper loop and it's dropped as before. The extra decode only happens for near-duplicates: once in 13.5 minutes of drama, a real 「ありがとうございます」 twice that Apple's transcriber also heard twice and the old code dropped. Synthesised repeats (`say -v Kyoko`, below) are all kept. No real prompt loop was found in the drama, episode openings or TV recordings available, so dropping one is untested on real audio. |
 | A5 / R10 | 12 | Text output read and translated whole sentences; subtitle output translated each Whisper line and read each cue on its own, so `yap listen` and `yap listen --srt` gave the same audio different translations and readings | Both layouts build lines with the same rule (sentence end, long pause, 80 columns). Subtitle output corrects, translates and reads each line once, then cuts it into cues: a cue's time comes from the Whisper lines it was made of (`CueTimeline`; at a boundary a cue starts when the next one starts, so none is shown over the pause), and its reading is its share of the line's reading. Text output is unchanged on two drama clips. Subtitle cues now wait for the end of the line rather than each Whisper line, which on those clips was the same moment. |
 | A6 | 12 | A short translation over several cues: the report said a cue was left without one, but `splitEvenly` actually cut inside words to make enough pieces ("Yes." over two cues: 「Ye」「s.」) | `shareOut` cuts only between words. Pieces are sized in proportion to their cues and prefer the end of a sentence, then other punctuation, so 托你的福 (おかげで) goes with the cue that starts with おかげで, as on a drama clip where an even split put it on the cue before. With fewer words than cues, neighbouring cues share a word. |
 | G1 | 11 | `--reading` came only from macOS's tokenizer, which gets counters, dates and context readings wrong (1日 1か, 4文目 4あやめ, 担がされる たん, 人気のない にんき, 派遣の方 ほう): 17 of 35 right on the new `Tests/reading_golden.txt` | With `--translator llm` or `--correct`, the same request returns a `reading`. The model gets the dictionary's reading of each kanji word and changes only the wrong ones, as jp-reader's AI check picks among dictionary readings. Measured: 29–34/35 with glm-5.3-flash, 33–34 with gpt-6-luna. Two other prompts were rejected: the whole line's dictionary reading as a hint (26/35, the model copied its mistakes), and no hint (32/35, but about 17 ordinary words misread in 80 corpus sentences: 罪 つい, 執務室 しむしつ). `AlignedReading` refuses a reading that changes anything but the kanji (and digits next to them), so the model can't rewrite the line under cover of reading it. The dictionary's reading is the fallback. |
@@ -450,15 +423,31 @@ Recorded so they aren't re-investigated.
   ```
 
 * `harness/`: standalone Swift programs that copy an algorithm out of `Sources/yap/`, for what the
-  test target can't reach. `settle/` covers preview alignment drift (J4), `decode/` the decode
-  schedule (L1), `nl/` and `nl2/` NLTokenizer on Japanese, and `tokens/` tokens per character,
-  Japanese vs English (1.20 vs 0.54).
+  test target can't reach. `decode/` covers the decode schedule (L1), `nl/` and `nl2/` NLTokenizer
+  on Japanese, and `tokens/` tokens per character, Japanese vs English (1.20 vs 0.54).
 
   ```bash
-  for d in settle decode nl nl2; do
+  for d in decode nl nl2; do
     (cd harness/"$d" && swiftc -O main.swift -o "/tmp/yap-$d" && "/tmp/yap-$d")
   done
   python3 harness/tokens/tokens.py     # needs the cached Whisper tokenizer
+  ```
+
+* Preview alignment (J4): record what Apple heard and every cut, then score the cuts and replay
+  them with other methods. The script checks its port of the Swift code makes the logged cuts.
+
+  ```bash
+  YAP_DEBUG_SETTLE=ep01.jsonl yap listen -l ja-JP --engine whisper --input ep01.wav --input-speed 2
+  scripts/settle_replay.py ep01.jsonl ep02.jsonl …
+  ```
+
+* Repeated lines (A3): the same line twice with a pause between, which should give two lines.
+
+  ```bash
+  for i in 1 2; do say -v Kyoko -o p$i.aiff "ちょっと待って。"
+    ffmpeg -v error -y -i p$i.aiff -af apad=pad_dur=1.5 -ac 1 -ar 16000 p$i.wav; done
+  ffmpeg -v error -y -i p1.wav -i p2.wav -filter_complex concat=n=2:v=0:a=1 twice.wav
+  YAP_DEBUG_FILTERS=1 yap listen -l ja-JP --engine whisper --input twice.wav --no-preview
   ```
 
 * Short-utterance checks (R1, R2, R13): make clips with

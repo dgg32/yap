@@ -174,10 +174,10 @@ extension Listen {
         /// line, so the filter log leaves out tentative and discarded speculative decodes.
         var decodeNotes: [String] = []
 
-        func transcribe(_ samples: [Float]) async throws -> [TranscriptionSegment] {
+        func transcribe(_ samples: [Float], withPreviousLine: Bool = true) async throws -> [TranscriptionSegment] {
             decodeNotes = []
             // Only the end of the previous line matters as context, and each prompt token costs decode time
-            let prompt = vocabularyTokens + tokens(previousLine, limit: 16)
+            let prompt = vocabularyTokens + (withPreviousLine ? tokens(previousLine, limit: 16) : [])
             options.promptTokens = prompt.isEmpty ? nil : prompt
             timing?.decodeBegan()
             let results = try await whisper.transcribe(audioArray: samples, decodeOptions: options)
@@ -214,18 +214,32 @@ extension Listen {
         }
 
         var recentFinals: [String] = []
-        /// `length` is the number of samples that were transcribed, from `offset`.
-        func emitFinal(_ segment: TranscriptionSegment, offset: Int, length: Int) {
+        /// `audio` is what was transcribed, from `offset`.
+        func emitFinal(_ segment: TranscriptionSegment, offset: Int, audio: [Float]) async throws {
+            let length = audio.count
             let text = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            // A line nearly identical to a recent one is Whisper looping or re-reading the same audio
             guard !text.isEmpty else { return }
             if let reason = WhisperFilter.unreliability(of: segment, vocabulary: vocabulary) {
                 DebugFilters.dropped(text, reason: reason)
                 return
             }
+            // A line nearly identical to a recent one may be Whisper looping: prompted with the previous
+            // line, it can hear that line again in new audio (over music, say). Or the speaker said it
+            // again. Decode the line's audio once more without the previous line: a real repeat is
+            // heard again, a loop isn't.
             if let recent = recentFinals.first(where: { WhisperFilter.isNearDuplicate(text, $0) }) {
-                DebugFilters.dropped(text, reason: "near-duplicate of 「\(recent)」")
-                return
+                let margin = Int(sampleRate * 0.2)
+                let from = max(0, Int(Double(segment.start) * sampleRate) - margin)
+                let to = min(length, Int(Double(segment.end) * sampleRate) + margin)
+                let notes = decodeNotes
+                let again = from < to ? try await transcribe(Array(audio[from..<to]), withPreviousLine: false) : []
+                decodeNotes = notes
+                let heardAgain = again.map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }.joined()
+                guard WhisperFilter.isNearDuplicate(heardAgain, recent) else {
+                    DebugFilters.dropped(text, reason: "near-duplicate of 「\(recent)」, heard as 「\(heardAgain)」 without it as the prompt")
+                    return
+                }
+                DebugFilters.keptRepeat(text, heardAgain: heardAgain)
             }
             recentFinals = Array((recentFinals + [text]).suffix(3))
             previousLine = text
@@ -311,7 +325,7 @@ extension Listen {
                 }
                 speculative = nil
                 for segment in segments {
-                    emitFinal(segment, offset: offset, length: utterance.count)
+                    try await emitFinal(segment, offset: offset, audio: utterance)
                 }
                 audio.drop(upTo: offset + pause.upperBound - padding)
                 lastSpeechEnd = offset + pause.lowerBound
@@ -346,10 +360,11 @@ extension Listen {
                 let split = activity.quietestPoint(
                     in: (offset + Int(sampleRate * 4))..<min(end - Int(sampleRate * 1), offset + Int(sampleRate * 25))
                 ) - offset
-                let segments = try await transcribe(Array(samples[..<split]))
+                let chunk = Array(samples[..<split])
+                let segments = try await transcribe(chunk)
                 DebugFilters.report(decodeNotes)
                 for segment in segments {
-                    emitFinal(segment, offset: offset, length: split)
+                    try await emitFinal(segment, offset: offset, audio: chunk)
                 }
                 audio.drop(upTo: offset + split)
                 lastSpeechEnd = offset + split
@@ -368,7 +383,7 @@ extension Listen {
             if settled { DebugFilters.report(decodeNotes) }
 
             for segment in segments.prefix(finalCount) {
-                emitFinal(segment, offset: offset, length: samples.count)
+                try await emitFinal(segment, offset: offset, audio: samples)
             }
 
             if settled {
@@ -536,6 +551,7 @@ final class ApplePreview: @unchecked Sendable {
     }
 
     private func update(_ text: AttributedString, isFinal: Bool) {
+        DebugSettle.apple(text, isFinal: isFinal)
         lock.withLock {
             if isFinal {
                 finals.append(text)
@@ -564,11 +580,26 @@ final class ApplePreview: @unchecked Sendable {
     /// Whisper's text is missing most of it.
     ///
     /// Final Apple results have per-character times, so they're cut by time. Volatile results carry a
-    /// single time range for the whole text, so the cut is found by counting characters instead:
-    /// both transcribers write roughly the same number of characters, ignoring punctuation. When
-    /// Whisper's text can't be trusted for that, the cut is estimated from the time range.
+    /// single time range for the whole text, so the cut is estimated from where `end` falls in that
+    /// range, then moved to where Whisper's last letters appear in Apple's text, and to punctuation.
     func settle(_ whisperText: String, from start: Double, to end: Double) -> (heard: String, fallback: String?) {
         lock.withLock {
+            let consumedBefore = volatileConsumed
+            let result = settleLocked(whisperText, from: start, to: end)
+            if DebugSettle.isEnabled {
+                DebugSettle.settle([
+                    "whisper": whisperText, "start": start, "end": end, "volatile": String(volatile.characters),
+                    "consumedBefore": consumedBefore, "consumedAfter": volatileConsumed,
+                    "heard": result.heard, "fallback": result.fallback ?? NSNull(),
+                ])
+            }
+            return result
+        }
+    }
+
+    /// `settle`, with the lock held.
+    private func settleLocked(_ whisperText: String, from start: Double, to end: Double) -> (heard: String, fallback: String?) {
+        do {
             func letters(_ text: String) -> Int { text.filter { !Self.isPunctuation($0) }.count }
 
             // Apple's final results for this audio
@@ -609,19 +640,15 @@ final class ApplePreview: @unchecked Sendable {
             if estimatedCut == characters.count || estimatedCut == volatileConsumed {
                 volatileConsumed = estimatedCut
             } else {
-                // Count Whisper's characters into the volatile text, past what Apple's finals covered.
-                // Kanji and kana spellings of the same words differ in length, so move the cut to
-                // punctuation close by, where Apple marks the pause that ended Whisper's sentence.
-                var remaining = letters(whisperText) - letters(finalsText)
-                var index = volatileConsumed
-                while index < characters.count, remaining > 0 {
-                    if !Self.isPunctuation(characters[index]) { remaining -= 1 }
-                    index += 1
-                }
-                // Better still: where Whisper's last few characters also appear in Apple's text nearby
+                // Start from the time estimate. Counting Whisper's letters into Apple's text drifts when
+                // the two spell the same words differently (黄金聖闘士, おうごんせいとうし); measured on four
+                // drama clips (scripts/settle_replay.py), the time estimate misses by 1.06 letters on
+                // average against 2.06 for counting.
+                var index = estimatedCut
+                // Better: where Whisper's last few letters also appear in Apple's text nearby (0.82)
                 let tail = Array(whisperText.filter { !Self.isPunctuation($0) }.suffix(3))
-                let lowest = max(volatileConsumed + tail.count, index - 4)
-                let highest = min(characters.count, index + 4)
+                let lowest = max(volatileConsumed + tail.count, index - 8)
+                let highest = min(characters.count, index + 8)
                 let candidates = lowest <= highest ? Array(lowest...highest) : []
                 if tail.count == 3,
                    let match = candidates
@@ -629,6 +656,7 @@ final class ApplePreview: @unchecked Sendable {
                     .min(by: { abs($0 - index) < abs($1 - index) }) {
                     index = match
                 }
+                // Then to punctuation close by, where Apple marks the pause that ended Whisper's sentence
                 let nearby = max(volatileConsumed, index - 3)..<min(characters.count, index + 3)
                 if let punctuation = nearby
                     .filter({ Self.isPunctuation(characters[$0]) && !characters[$0].isWhitespace })
