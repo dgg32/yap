@@ -34,6 +34,19 @@ final class RecordingSink: CaptionSink {
         guard case .line(2, "次。") = line.appendFinal("次。", endsLine: true) else { Issue.record(); return }
     }
 
+    /// C9: a space before a word after any non-Japanese letter or punctuation, never next to Japanese.
+    @Test(arguments: [
+        ("Hello", "world", "Hello world"), ("Well…", "Hello", "Well… Hello"), ("Café", "au lait", "Café au lait"),
+        ("2024", "was", "2024 was"), ("はい。", "OK", "はい。OK"), ("OK", "です", "OKです"), ("そう", "ね", "そうね"),
+        ("Hello ", "world", "Hello world"), ("(", "Hello", "(Hello"),
+    ])
+    func piecesAreJoinedWithASpaceOnlyBetweenWords(_ first: String, _ second: String, _ joined: String) {
+        var line = LineBuilder()
+        _ = line.appendFinal(first, endsLine: false)
+        guard case .live(let text, _) = line.appendFinal(second, endsLine: false) else { Issue.record(); return }
+        #expect(text == joined)
+    }
+
     @Test func clearingTentativeReportsOnlyAChange() {
         var line = LineBuilder()
         #expect(line.clearTentative() == nil)
@@ -210,5 +223,52 @@ final class ReadingSink: CaptionSink {
 
     func handle(_ event: CaptionEvent) {
         if case let .cue(cue) = event { readings.append(cue.reading ?? "") }
+    }
+}
+
+/// R13: a very short cue is lengthened to a second, but never into the next cue.
+@Suite struct ShortCueTests {
+    func cue(_ start: Double, _ end: Double) -> Cue {
+        Cue(timeRange: CMTimeRange(start: CMTime(seconds: start, preferredTimescale: 1000),
+                                   end: CMTime(seconds: end, preferredTimescale: 1000)), text: "はい")
+    }
+
+    @Test(arguments: [
+        (0.0, 0.2, 5.0, 1.0),     // lengthened to a second
+        (0.0, 0.2, 0.6, 0.6),     // up to the next cue's start
+        (0.0, 0.2, 0.1, 0.2),     // never shortened, even if the next cue overlaps
+        (0.0, 2.5, 2.6, 2.5),     // long enough already
+    ])
+    func shortCueIsLengthened(_ start: Double, _ end: Double, _ nextStart: Double, _ shownEnd: Double) {
+        let range = SubtitleSink.displayedRange(of: cue(start, end), nextStart: nextStart)
+        #expect(abs(range.end.seconds - shownEnd) < 0.001)
+        #expect(range.start.seconds == start)
+    }
+
+    @Test func lastCueIsLengthenedToo() {
+        #expect(abs(SubtitleSink.displayedRange(of: cue(3, 3.2), nextStart: nil).end.seconds - 4) < 0.001)
+    }
+}
+
+/// R7: with a reading and a translation, a WebVTT cue keeps to two lines by putting the reading in ruby.
+@Suite struct SubtitleReadingTests {
+    let range = CMTimeRange(start: .zero, end: CMTime(seconds: 1, preferredTimescale: 1000))
+    let ruby = [["今日", "きょう"], ["はいい"], ["天気", "てんき"], ["<だ>"]]
+
+    @Test func vttPutsTheReadingInRuby() {
+        let cue = OutputFormat.vtt.formatSegment(index: 1, timeRange: range, text: "今日はいい天気<だ>",
+                                                 reading: "きょうはいいてんき<だ>", ruby: ruby, translation: "Nice weather today")
+        #expect(cue.hasSuffix("\n<ruby>今日<rt>きょう</rt></ruby>はいい<ruby>天気<rt>てんき</rt></ruby>&lt;だ&gt;\nNice weather today"))
+    }
+
+    @Test func srtKeepsTheReadingOnItsOwnLine() {
+        let cue = OutputFormat.srt.formatSegment(index: 1, timeRange: range, text: "今日はいい天気",
+                                                 reading: "きょうはいいてんき", ruby: ruby, translation: "Nice weather today")
+        #expect(cue.hasSuffix("\n今日はいい天気\nきょうはいいてんき\nNice weather today"))
+    }
+
+    @Test func vttWithoutRubyKeepsTheReadingLine() {
+        let cue = OutputFormat.vtt.formatSegment(index: 1, timeRange: range, text: "今日", reading: "きょう")
+        #expect(cue.hasSuffix("\n今日\nきょう"))
     }
 }

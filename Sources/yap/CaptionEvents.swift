@@ -38,6 +38,8 @@ struct Cue {
     var timeRange: CMTimeRange
     var text: String
     var reading: String?
+    /// `reading` lined up with `text`, for ruby: runs of text, each with its reading if it has kanji.
+    var ruby: [[String]]?
     var translation: String?
     var words: [Word]?
 }
@@ -245,9 +247,15 @@ final class TerminalSink: CaptionSink {
 
 /// SRT, VTT or JSON output: a header, the cues as they come, and a footer.
 final class SubtitleSink: CaptionSink {
+    /// A cue shorter than this is lengthened, up to the next cue's start: Whisper can end a short
+    /// utterance early, and a 0.2 s 「はい」 only flashes on screen (BUG.md R13).
+    nonisolated static let minimumDuration = 1.0
+
     private let format: OutputFormat
     private let locale: Locale
     private var segmentIndex = 0
+    /// The last cue, written once the next one shows how far it may be lengthened.
+    private var held: Cue?
 
     init(format: OutputFormat, locale: Locale) {
         self.format = format
@@ -263,23 +271,11 @@ final class SubtitleSink: CaptionSink {
                 print(header)
             }
         case let .cue(cue):
-            if segmentIndex > 0, let sep = format.segmentSeparator {
-                print(sep, terminator: "")
-            }
-            segmentIndex += 1
-            print(
-                format.formatSegment(
-                    index: segmentIndex,
-                    timeRange: cue.timeRange,
-                    text: cue.text,
-                    words: cue.words?.map { ($0.text, $0.timeRange) },
-                    reading: cue.reading,
-                    translation: cue.translation
-                ),
-                terminator: ""
-            )
-            fflush(stdout)
+            if let held { write(held, nextStart: cue.timeRange.start.seconds) }
+            held = cue
         case .finished:
+            if let held { write(held, nextStart: nil) }
+            held = nil
             if segmentIndex > 0 { print() }
             if let footer = format.footer {
                 print(footer)
@@ -287,6 +283,34 @@ final class SubtitleSink: CaptionSink {
         case .live, .line, .note, .notesDone, .translatorActive:
             break
         }
+    }
+
+    /// `cue`'s time range, lengthened to `minimumDuration` where it ends before `nextStart`.
+    nonisolated static func displayedRange(of cue: Cue, nextStart: Double?) -> CMTimeRange {
+        let start = cue.timeRange.start.seconds, end = cue.timeRange.end.seconds
+        guard end - start < minimumDuration else { return cue.timeRange }
+        let lengthened = max(end, min(start + minimumDuration, nextStart ?? .infinity))
+        return CMTimeRange(start: cue.timeRange.start, end: CMTime(seconds: lengthened, preferredTimescale: 1000))
+    }
+
+    private func write(_ cue: Cue, nextStart: Double?) {
+        if segmentIndex > 0, let sep = format.segmentSeparator {
+            print(sep, terminator: "")
+        }
+        segmentIndex += 1
+        print(
+            format.formatSegment(
+                index: segmentIndex,
+                timeRange: Self.displayedRange(of: cue, nextStart: nextStart),
+                text: cue.text,
+                words: cue.words?.map { ($0.text, $0.timeRange) },
+                reading: cue.reading,
+                ruby: cue.ruby,
+                translation: cue.translation
+            ),
+            terminator: ""
+        )
+        fflush(stdout)
     }
 }
 
@@ -314,11 +338,19 @@ struct LineBuilder {
         return .live(final: open, tentative: "")
     }
 
+    /// Japanese needs no space between the pieces of a line (「。」 then 「次」, or 「です」 then 「OK」), but
+    /// other words do, after a letter, a digit or punctuation such as "…" or "," (BUG.md C9).
+    static func needsSpace(between last: Character, and first: Character) -> Bool {
+        let isJapanese = { (c: Character) in PreviewText.hasJapanese(String(c)) }
+        let opens = [.openPunctuation, .initialPunctuation].contains(last.unicodeScalars.first?.properties.generalCategory)
+        return !isJapanese(last) && !isJapanese(first)
+            && (last.isLetter || last.isNumber || last.isPunctuation && !opens)
+            && (first.isLetter || first.isNumber)
+    }
+
     /// Adds final text to the current line, ending the line if `endsLine` (`.line`), else `.live`.
     mutating func appendFinal(_ text: String, endsLine: Bool) -> CaptionEvent {
-        // Japanese needs no space between the pieces of a line, but English words do
-        if let last = open.last, let first = text.first, last.isASCII, first.isASCII,
-           last.isLetter || last.isNumber || last.isPunctuation, first.isLetter || first.isNumber {
+        if let last = open.last, let first = text.first, Self.needsSpace(between: last, and: first) {
             open += " "
         }
         open += text

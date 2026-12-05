@@ -275,7 +275,8 @@ final class CaptionAssembler {
                 start: CMTime(seconds: timeline.time(atCharacter: cue.start * scale, startingCue: true), preferredTimescale: 1000),
                 end: CMTime(seconds: timeline.time(atCharacter: cue.end * scale, startingCue: false), preferredTimescale: 1000)
             )
-            sink.handle(.cue(Cue(timeRange: timeRange, text: cue.text, reading: cueReading, translation: translation)))
+            let ruby = cueReading.flatMap { AlignedReading(text: cue.text, reading: $0)?.ruby }
+            sink.handle(.cue(Cue(timeRange: timeRange, text: cue.text, reading: cueReading, ruby: ruby, translation: translation)))
         }
     }
 }

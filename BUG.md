@@ -12,7 +12,7 @@ round 6 fixed what it found, except C6, C8 and C9. Round 9 (2026-11-21) reviewed
 translator and the `--correct` feature; round 10 (the same day) fixed E1, E3, E4, E5 and E8 and
 measured E2. Round 11 (2026-11-28) brought over what the jp-reader project learned about
 Japanese readings (G1–G5). Round 12 (2026-12-05) restructured the output into caption events,
-ran `yap web`'s captioning in-process, fixed A5/R10, A6, J4, A3, S4, S7, C8, E7, C6 and S1, and put the tests in CI. This
+ran `yap web`'s captioning in-process, fixed A5/R10, A6, J4, A3, S4, S7, C8, E7, C6, S1, C9, R13 and R7, and put the tests in CI. This
 file lists what is **still open**, then a one-line record of what was fixed, then what was checked
 and is *not* a bug. The full write-ups of fixed findings, with their measurements, are in git
 history (`git log -p BUG.md`).
@@ -31,12 +31,9 @@ Nothing High is open.
 | [E6](#e6) | Medium | Testing | The read-aloud fixture can't be reproduced: it needs a prototype flag that no longer exists |
 | [L9](#l9) | Medium | Quality | Reported: long lines occasionally go missing. Not reproduced yet |
 | [L2](#l2) | Low | Latency | Speech with no pause gets no final text for 10 s |
-| [R7](#r7) | Low | Output | With `--reading` and `--translate`, an SRT cue has three lines; many players show two |
 | [R11](#r11) | Low | Memory | `--input` decodes the whole file into memory (≈96 MB for 25 minutes) |
 | [R12](#r12) | Low | Quality · VAD | With `--vad energy`, dialogue quieter than 2× the music bed isn't detected (old N1/N2) |
-| [R13](#r13) | Low | Output | Whisper's timestamps for a very short utterance are short: a 0.4 s 「はい」 becomes a 0.2 s cue |
 | [B4](#b4) | Low | Translation | The translation source language always comes from `--locale` |
-| [C9](#c9) | Low | Output | A space is only inserted between two ASCII pieces of a line |
 
 <a id="e6"></a>
 ### E6 — Medium: the read-aloud fixture can't be reproduced
@@ -56,22 +53,6 @@ but it can't be re-measured, and it doesn't measure the current code.
 Fix: re-run the passages with the current `yap` and replace the sections, so the fixture is a
 baseline again.
 
-<a id="c9"></a>
-### C9 — Low: a space is only inserted between two ASCII pieces of a line
-
-`LineBuilder.appendFinal` (in `CaptionEvents.swift`) joins the pieces of a line:
-
-```swift
-if let last = open.last, let first = text.first, last.isASCII, first.isASCII,
-   last.isLetter || last.isNumber || last.isPunctuation, first.isLetter || first.isNumber {
-    open += " "
-}
-```
-
-The `isASCII` guard is right for Japanese (no space between 「。」 and the next word), but it also
-means a line ending in a non-ASCII punctuation mark gets no space before an English word:
-"…" + "Hello" becomes "…Hello".
-
 <a id="l2"></a>
 ### L2 — Low: no final text for 10 s of speech without a pause
 
@@ -79,12 +60,6 @@ With the preview running, an utterance is cut at a detected pause, and only afte
 is none. The Silero VAD finds pauses under music, so this only affects genuinely continuous
 speech. The README documents it. Kept as a known trade-off: cutting earlier gives Whisper less
 context.
-
-<a id="r7"></a>
-### R7 — Low: three-line SRT cues
-
-With `--reading` and `--translate`, a cue is text + reading + translation. Three-line cues are
-valid SRT, but many players render only two. Consider keeping the reading in the terminal only.
 
 <a id="r11"></a>
 ### R11 — Low: `--input` holds the whole recording in memory
@@ -132,14 +107,6 @@ untranscribed, and only Apple's text can cover it), or Apple's fallback arriving
 (「すみ」, 「ませ」). `YAP_DEBUG_FILTERS=1` tells these apart. Next step: a log or a recording of a
 scene where it happens.
 
-<a id="r13"></a>
-### R13 — Low: very short utterances get very short cues
-
-Found while verifying the R2 fix. With `--input` on a 0.43 s 「はい」, the SRT cue is
-`00:00:00,000 --> 00:00:00,199`: Whisper places the segment end too early for audio this short.
-The text is right, but a 0.2 s cue barely flashes on screen. A minimum cue duration (for example
-extending to the next cue's start, up to ~1 s) would fix it.
-
 <a id="b4"></a>
 ### B4 — Low: the translation source is `--locale`
 
@@ -153,6 +120,9 @@ from a language other than the one being recognised. Fine until someone asks for
 
 | ID | Round | Was | Fix |
 |---|---|---|---|
+| C9 | 12 | Pieces of a line were joined with a space only between two ASCII characters, so "…" + "Hello" gave "…Hello" | `LineBuilder.needsSpace`: a space between any two non-Japanese pieces after a letter, digit or punctuation, except after an opening bracket or quote; never next to Japanese. |
+| R13 | 12 | Whisper ends a very short utterance early: a 0.43 s 「はい」 became a 0.2 s cue | A cue shorter than 1 s is lengthened to 1 s, never into the next cue. Subtitle output holds each cue until the next one arrives, so live SRT/VTT is written one cue late. |
+| R7 | 12 | With `--reading` and `--translate`, a subtitle cue had three lines | WebVTT puts the reading in ruby above the kanji, keeping a cue to two lines. SRT has no ruby and keeps the reading on its own line. |
 | C6 | 12 | With `--no-preview` on a terminal, Whisper decoded the whole pending audio every 0.3 s for its live text, and its final lines came from those decodes | Final lines follow the same schedule as every other mode (each utterance decoded once, at its pause). Whisper's live text is a separate decode at most once a second, plus the speculative decode at a pause, which comes free. On a 30 s anime clip through a pty, CPU went from 7.7 s to 5.8 s (with the preview: 4.3 s), so `--no-preview`'s extra cost went from +78% to +35%. |
 | S1 | 12 | Nothing said which model was loaded (variant names don't say which are turbo), and a mistyped `--whisper-model` gave WhisperKit's `No models found matching "*openai*…/*"` | yap prints `Whisper model: openai_whisper-large-v3-v20240930 (argmaxinc/whisperkit-coreml, 4-layer decoder)` at start-up, the depth read from the model's `config.json`. A mistyped name lists the models in the default repository and the shortcuts. |
 | S7 | 12 | CI didn't run the tests, and `ApplePreview.settle` had none because it needs a live `SpeechAnalyzer` | `.github/workflows/Test.yml` builds and tests every push on macOS 26. The text and the cut logic moved into `PreviewText`, a value without a transcriber; `PreviewTextTests` feed it made-up timed results (cut by time, different spellings, finals, fallbacks, revisions). A replay of an anime clip with `scripts/settle_replay.py` shows the same cuts as before. |

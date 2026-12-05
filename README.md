@@ -295,7 +295,7 @@ With `--engine whisper`, `--reading` shows each final line again in hiragana, fo
 - **The LLM** gets the dictionary's reading of each kanji word and changes only the ones that are wrong in context. It got 33–34 of the 35 right with gpt-6-luna, the default, and 29–34 with glm-5.3-flash (it varies from run to run). On 80 sentences of a novel it fixed names, ages and context readings (正道 まさみち, 十八歳 じゅうはっさい, 他に ほかに) and made one or two mistakes of its own with glm-5.3-flash, none with gpt-6-luna. Its reading has to fit the line: only the kanji (and the digits next to them) may change. If it doesn't fit, the dictionary's reading is shown (`YAP_DEBUG_FILTERS=1` logs each case).
 - **Consistency:** a two-kanji word (usually a name) that the LLM read differently from the dictionary is remembered for the rest of the session and sent with each request, so it reads the same every time, even after it has left the four lines of context. Pin a name in the [vocabulary file](#vocabulary-files) to fix it from the start.
 - **Text output:** the reading is printed in yellow under the line once it ends, above the translation when `--translate` is used. When the LLM reads the line, the reading appears with the translation, about a second later.
-- **SRT/VTT:** the reading is a line below the text in each cue. **JSON:** a `reading` field.
+- **VTT:** the reading is ruby above the kanji (`<ruby>天気<rt>てんき</rt></ruby>`), so a cue with a translation keeps to two lines. **SRT**, which has no ruby, puts the reading on a line below the text. **JSON:** a `reading` field.
 - A misheard word gets the reading of what was misheard, unless `--correct` fixes it.
 
 #### Testing on a recording

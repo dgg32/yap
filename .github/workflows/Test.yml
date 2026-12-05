@@ -23,8 +23,8 @@ jobs:
           key: spm-${{ runner.os }}-${{ hashFiles('Package.resolved') }}
           restore-keys: spm-${{ runner.os }}-
       - name: Build
-        # Swift 6.3 has hung on this code for over 30 minutes. After 10, show what each compiler
-        # process is compiling, and where it is, then fail.
+        # A CI build once ran for over 30 minutes, with Swift 6.3 printing one error again and again.
+        # After 10 minutes, show what each compiler process is compiling, and where it is, then fail.
         run: |
           swift build --build-tests -Xswiftc -Xfrontend -Xswiftc -solver-expression-time-threshold=60 &
           build=$!
