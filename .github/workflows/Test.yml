@@ -9,6 +9,7 @@ jobs:
     # A pull request from this repository is already tested by its push
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: macos-26
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain
@@ -22,6 +23,7 @@ jobs:
           key: spm-${{ runner.os }}-${{ hashFiles('Package.resolved') }}
           restore-keys: spm-${{ runner.os }}-
       - name: Build
-        run: swift build --build-tests
+        # An expression the type checker can't solve fails after 60 s, naming it, instead of 10 minutes
+        run: swift build --build-tests -Xswiftc -Xfrontend -Xswiftc -solver-expression-time-threshold=60
       - name: Test
         run: swift test --skip-build
