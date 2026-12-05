@@ -1,3 +1,4 @@
+import ArgumentParser
 @preconcurrency import AVFoundation
 import CoreMedia
 import NaturalLanguage
@@ -23,6 +24,7 @@ extension Listen {
     /// to show Whisper's own tentative text.
     @MainActor func runWhisper(vocabulary terms: Vocabulary, sink: CaptionSink, control: CaptureControl) async throws {
         let vocabulary = terms.terms
+        let checks = WhisperFilter.Check.enabled(disabling: noFilter)
         guard let targetFormat = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
             sampleRate: Double(WhisperKit.sampleRate),
@@ -207,7 +209,9 @@ extension Listen {
                     return segment
                 }
                 .filter {
-                    guard WhisperFilter.isLikelyHallucination($0) else { return true }
+                    // A line without letters is never shown; the rest only with the check on
+                    let empty = WhisperFilter.letters($0.text).isEmpty
+                    guard empty || (checks.contains(.hallucination) && WhisperFilter.isLikelyHallucination($0)) else { return true }
                     decodeNotes.append(DebugFilters.dropNote($0.text, reason: "hallucination or filler"))
                     return false
                 }
@@ -224,7 +228,7 @@ extension Listen {
             // window is padded to 30 s), overlapping the next line
             let end = base + min(Double(segment.end), Double(length) / sampleRate)
             let start = min(base + Double(segment.start), end)
-            let unreliability = WhisperFilter.unreliability(of: segment, vocabulary: vocabulary)
+            let unreliability = WhisperFilter.unreliability(of: segment, vocabulary: vocabulary, checks: checks)
             DebugSettle.segment(text, start: start, end: end, avgLogprob: segment.avgLogprob,
                                 compressionRatio: segment.compressionRatio, dropped: unreliability)
             if let reason = unreliability {
@@ -235,7 +239,7 @@ extension Listen {
             // line, it can hear that line again in new audio (over music, say). Or the speaker said it
             // again. Decode the line's audio once more without the previous line: a real repeat is
             // heard again, a loop isn't.
-            if let recent = recentFinals.first(where: { WhisperFilter.isNearDuplicate(text, $0) }) {
+            if checks.contains(.duplicate), let recent = recentFinals.first(where: { WhisperFilter.isNearDuplicate(text, $0) }) {
                 let margin = Int(sampleRate * 0.2)
                 let from = max(0, Int(Double(segment.start) * sampleRate) - margin)
                 let to = min(length, Int(Double(segment.end) * sampleRate) + margin)
@@ -776,6 +780,31 @@ enum AudioLevel {
 // MARK: - WhisperFilter
 
 enum WhisperFilter {
+    /// The checks that drop a final Whisper line, each of which `--no-filter` can turn off.
+    enum Check: String, ExpressibleByArgument, CaseIterable, Sendable {
+        /// Stock phrases Whisper invents on silence (ご視聴ありがとうございました) and lines of fillers
+        case hallucination
+        /// Whisper is very unsure of the line (average token log-probability below -1.2)
+        case confidence
+        /// The line compresses too well: Whisper looping
+        case compression
+        /// A phrase repeated back to back for most of the line: Whisper looping
+        case repetition
+        /// The line is the --vocabulary list read back
+        case vocabulary
+        /// A line nearly the same as a recent one that isn't heard again without that line as the prompt
+        case duplicate
+        /// Every check above
+        case all
+
+        static let every = Set(allCases).subtracting([.all])
+
+        /// The checks left on when `disabled` are turned off.
+        static func enabled(disabling disabled: [Check]) -> Set<Check> {
+            disabled.contains(.all) ? [] : every.subtracting(disabled)
+        }
+    }
+
     /// Phrases Whisper tends to invent on music or silence (learned from video subtitles). Matched as
     /// regular expressions to also catch misspellings like ご視力ありがとうございました, and only when
     /// the phrase is essentially the whole line, so real speech that contains these words is kept.
@@ -820,13 +849,21 @@ enum WhisperFilter {
     }
 
     /// Why `isUnreliable` is true for `segment`, or nil.
-    static func unreliability(of segment: TranscriptionSegment, vocabulary: [String] = []) -> String? {
+    static func unreliability(of segment: TranscriptionSegment, vocabulary: [String] = [],
+                              checks: Set<Check> = Check.every) -> String? {
         let content = letters(segment.text)
-        // No `noSpeechProb` test: WhisperKit leaves it at 0, and would set it for the whole decode, not the segment
-        if segment.avgLogprob < -1.2 { return String(format: "low confidence (avgLogprob %.2f)", segment.avgLogprob) }
-        if segment.compressionRatio > 2.4 { return String(format: "compression ratio %.2f", segment.compressionRatio) }
-        if hasRepeatedPhrase(content) { return "repeated phrase" }
-        if recitesVocabulary(content, vocabulary: vocabulary) { return "recites the vocabulary" }
+        // No `noSpeechProb` test: WhisperKit leaves it at 0, and would set it for the whole decode, not the segment.
+        // -1.2 holds for Japanese too, despite its ~2.3× more tokens per character: on anime, lines at
+        // -0.6 and above match Apple's transcription 97% of the time, lines below -1.2 are noise or
+        // badly garbled speech, and almost none fall in between (BUG.md S4).
+        if checks.contains(.confidence), segment.avgLogprob < -1.2 {
+            return String(format: "low confidence (avgLogprob %.2f)", segment.avgLogprob)
+        }
+        if checks.contains(.compression), segment.compressionRatio > 2.4 {
+            return String(format: "compression ratio %.2f", segment.compressionRatio)
+        }
+        if checks.contains(.repetition), hasRepeatedPhrase(content) { return "repeated phrase" }
+        if checks.contains(.vocabulary), recitesVocabulary(content, vocabulary: vocabulary) { return "recites the vocabulary" }
         return nil
     }
 

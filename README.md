@@ -445,6 +445,8 @@ With `YAP_DEBUG_FILTERS=1`, yap reports on stderr every Whisper line it drops an
 YAP_DEBUG_FILTERS=1 yap listen -l ja-JP --engine whisper --vocabulary seiya.txt --translate en 2> filters.log
 ```
 
+If a check drops lines it shouldn't, turn it off with `--no-filter`: `hallucination`, `confidence`, `compression`, `repetition`, `vocabulary`, `duplicate`, or `all`. Repeat it to turn off several. With every check off you'll see what they catch: on anime with music, Whisper's loops and invented lines.
+
 #### Checking readings
 
 `yap reading` (not listed in the help) reads lines of Japanese as `--reading` does, without audio:

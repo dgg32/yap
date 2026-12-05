@@ -12,7 +12,7 @@ round 6 fixed what it found, except C6, C8 and C9. Round 9 (2026-11-21) reviewed
 translator and the `--correct` feature; round 10 (the same day) fixed E1, E3, E4, E5 and E8 and
 measured E2. Round 11 (2026-11-28) brought over what the jp-reader project learned about
 Japanese readings (G1–G5). Round 12 (2026-12-05) restructured the output into caption events,
-ran `yap web`'s captioning in-process and fixed A5/R10, A6, J4 and A3. This
+ran `yap web`'s captioning in-process, fixed A5/R10, A6, J4, A3 and S4, and put the tests in CI. This
 file lists what is **still open**, then a one-line record of what was fixed, then what was checked
 and is *not* a bug. The full write-ups of fixed findings, with their measurements, are in git
 history (`git log -p BUG.md`).
@@ -31,7 +31,6 @@ Nothing High is open.
 | [E6](#e6) | Medium | Testing | The read-aloud fixture can't be reproduced: it needs a prototype flag that no longer exists |
 | [E7](#e7) | Low | Hygiene | `topic.log`, the output of an abandoned prototype, is committed at the repository root |
 | [C6](#c6) | Medium | Latency | `--no-preview` on a terminal still re-decodes the whole pending buffer every tick (+37 % CPU) |
-| [S4](#s4) | Medium | Quality · filters | The filters can't be turned off, and the confidence thresholds are tuned for English |
 | [L9](#l9) | Medium | Quality | Reported: long lines occasionally go missing. Not reproduced yet |
 | [L2](#l2) | Low | Latency | Speech with no pause gets no final text for 10 s |
 | [R7](#r7) | Low | Output | With `--reading` and `--translate`, an SRT cue has three lines; many players show two |
@@ -40,7 +39,7 @@ Nothing High is open.
 | [R13](#r13) | Low | Output | Whisper's timestamps for a very short utterance are short: a 0.4 s 「はい」 becomes a 0.2 s cue |
 | [B4](#b4) | Low | Translation | The translation source language always comes from `--locale` |
 | [S1](#s1) | Low | Suggestion | Show which model was resolved; make the "No models found" error friendlier |
-| [S7](#s7) | Low | Testing | CI doesn't run the tests, and `ApplePreview.settle` has no tests |
+| [S7](#s7) | Low | Testing | `ApplePreview.settle` has no unit tests |
 | [C8](#c8) | Low | Robustness | `MCP_Command` hard-codes the server version |
 | [C9](#c9) | Low | Output | A space is only inserted between two ASCII pieces of a line |
 
@@ -115,15 +114,6 @@ if let last = open.last, let first = text.first, last.isASCII, first.isASCII,
 The `isASCII` guard is right for Japanese (no space between 「。」 and the next word), but it also
 means a line ending in a non-ASCII punctuation mark gets no space before an English word:
 "…" + "Hello" becomes "…Hello".
-
-<a id="s4"></a>
-### S4 — Medium: the filters aren't configurable
-
-The loop, duplicate, hallucination and vocabulary-recitation filters have been tuned so they no
-longer delete ordinary Japanese (J1, J2, J6, J7). But there is still no way to turn them off when
-they're wrong, and the `avgLogprob < -1` / `< -1.2` thresholds are English numbers. Japanese
-transcriptions have systematically lower log-probabilities (about 2.3× more tokens per
-character). A `--no-filter` flag, plus measuring the threshold on the CER clips, would cover both.
 
 <a id="l2"></a>
 ### L2 — Low: no final text for 10 s of speech without a pause
@@ -211,12 +201,12 @@ prevent the confusion. A mistyped `--whisper-model` gives WhisperKit's raw
 the shortcuts instead.
 
 <a id="s7"></a>
-### S7 — Low: tests in CI
+### S7 — Low: `ApplePreview.settle` has no unit tests
 
-`Tests/yapTests/` has 38 tests in 7 suites, all passing. But `.github/workflows/Release.yml`
-only builds on tags and doesn't run them. `ApplePreview.settle`, where J4 lived, has no unit tests (`scripts/settle_replay.py` scores it from logs)
-because it needs a live `SpeechAnalyzer`. Extracting its cut logic into a pure function would
-make it testable.
+CI (`.github/workflows/Test.yml`) builds and runs the tests on every push, on macOS 26 with the
+Swift it ships. `ApplePreview.settle`, where J4 lived, still has no unit tests
+(`scripts/settle_replay.py` scores it from logs) because it needs a live `SpeechAnalyzer`.
+Extracting its cut logic into a pure function would make it testable.
 
 ---
 
@@ -224,6 +214,7 @@ make it testable.
 
 | ID | Round | Was | Fix |
 |---|---|---|---|
+| S4 | 12 | The filters couldn't be turned off, and the `avgLogprob < -1.2` threshold was an English number, untested on Japanese | `--no-filter <check>` (repeatable) turns off hallucination, confidence, compression, repetition, vocabulary, duplicate, or all. The threshold was measured on three anime episodes with music (207 lines, `YAP_DEBUG_SEGMENTS` against Apple's transcription): avgLogprob is bimodal. Lines at -0.6 and above match Apple 97% of the time; lines below -1.2 are noise or badly garbled speech, for which Apple's text, the fallback, is better; none fell between -1.5 and -0.6. So -1.2 stays. No line was dropped by another filter that confidence didn't already drop, no kept line had a compression ratio over 2.0, and the hallucination filter only dropped punctuation and empty lines. |
 | J4 | 12 | Apple's live (volatile) text was cut by counting Whisper's letters into it, which drifts when the two spell the same words differently (黄金聖闘士, おうごんせいとうし); the time estimate was only used when counting couldn't be | The cut starts from the time estimate, moves to where Whisper's last 3 letters also appear in Apple's text within 8 characters, then snaps to punctuation. Measured with `YAP_DEBUG_SETTLE` logs of four 3-minute drama clips and `scripts/settle_replay.py`, which takes the true cut from the per-character times of Apple's later final results: within a letter on 87 % of 87 cuts (was 77 %), mean error 0.82 letters (was 2.06). A volatile result's single time range starts at the start of the stretch, before the speech, and includes pauses, so the time estimate alone is not enough (79 %, 1.06). `harness/settle/`, which copied the old code, is gone. |
 | A3 | 12 | A line said twice in a row was dropped as a Whisper loop (`isNearDuplicate` against the last 3 lines) | A near-duplicate's audio is decoded again without the previous line as the prompt. If Whisper hears it again, the speaker said it again and it's kept; if not, the prompt made Whisper loop and it's dropped as before. The extra decode only happens for near-duplicates: once in 13.5 minutes of drama, a real 「ありがとうございます」 twice that Apple's transcriber also heard twice and the old code dropped. Synthesised repeats (`say -v Kyoko`, below) are all kept. No real prompt loop was found in the drama, episode openings or TV recordings available, so dropping one is untested on real audio. |
 | A5 / R10 | 12 | Text output read and translated whole sentences; subtitle output translated each Whisper line and read each cue on its own, so `yap listen` and `yap listen --srt` gave the same audio different translations and readings | Both layouts build lines with the same rule (sentence end, long pause, 80 columns). Subtitle output corrects, translates and reads each line once, then cuts it into cues: a cue's time comes from the Whisper lines it was made of (`CueTimeline`; at a boundary a cue starts when the next one starts, so none is shown over the pause), and its reading is its share of the line's reading. Text output is unchanged on two drama clips. Subtitle cues now wait for the end of the line rather than each Whisper line, which on those clips was the same moment. |

@@ -99,6 +99,15 @@ struct Listen: AsyncParsableCommand {
     ) var reading: Bool = false
 
     @Option(
+        name: .customLong("no-filter"),
+        help: ArgumentHelp(
+            "With --engine whisper, turn off a check that drops final lines: \(WhisperFilter.Check.allCases.map(\.rawValue).joined(separator: ", ")). Repeatable.",
+            discussion: "hallucination drops stock phrases Whisper invents on silence and lines of fillers; confidence, lines Whisper is very unsure of; compression and repetition, Whisper looping; vocabulary, the --vocabulary list read back; duplicate, a line repeating a recent one that isn't heard again on its own. With the preview, Apple's text fills in a dropped line. YAP_DEBUG_FILTERS=1 logs every line dropped and why.",
+            valueName: "check"
+        )
+    ) var noFilter: [WhisperFilter.Check] = []
+
+    @Option(
         help: ArgumentHelp(
             "Play an audio or video file through the live pipeline instead of capturing system audio.",
             discussion: "For trying changes on the same recording. Plays in real time unless --input-speed says otherwise. MKV and other formats AVFoundation can't read need ffmpeg."
@@ -132,6 +141,9 @@ struct Listen: AsyncParsableCommand {
         }
         if reading, engine != .whisper {
             throw ValidationError("--reading requires --engine whisper.")
+        }
+        if !noFilter.isEmpty, engine != .whisper {
+            throw ValidationError("--no-filter requires --engine whisper.")
         }
         if inputSpeed <= 0 {
             throw ValidationError("--input-speed must be greater than 0.")
