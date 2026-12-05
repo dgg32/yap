@@ -138,17 +138,29 @@ enum DebugFilters {
 
 /// With `YAP_DEBUG_SETTLE=<file>`, records in that file, one JSON object per line and in order, each
 /// result of Apple's transcriber (`apple`) and each time a Whisper line settled the preview text
-/// (`settle`). `scripts/settle_replay.py` scores the cuts against the times in Apple's final results
+/// (`settle`). With `YAP_DEBUG_SEGMENTS=<file>`, records each final Whisper line, with its confidence,
+/// compression ratio and audio time, and the filter that dropped it, if any (`segment`). `scripts/settle_replay.py` scores the cuts against the times in Apple's final results
 /// and replays the log with other ways of cutting.
 enum DebugSettle {
     private static let lock = NSLock()
-    private static let file: FileHandle? = {
-        guard let path = ProcessInfo.processInfo.environment["YAP_DEBUG_SETTLE"], !path.isEmpty,
+    private static let file = open("YAP_DEBUG_SETTLE")
+    private static let segmentFile = open("YAP_DEBUG_SEGMENTS")
+
+    private static func open(_ variable: String) -> FileHandle? {
+        guard let path = ProcessInfo.processInfo.environment[variable], !path.isEmpty,
               FileManager.default.createFile(atPath: path, contents: nil) else { return nil }
         return FileHandle(forWritingAtPath: path)
-    }()
+    }
 
     static var isEnabled: Bool { file != nil }
+
+    static func segment(_ text: String, start: Double, end: Double, avgLogprob: Float, compressionRatio: Float, dropped: String?) {
+        guard segmentFile != nil else { return }
+        write([
+            "type": "segment", "text": text, "start": start, "end": end, "avgLogprob": Double(avgLogprob),
+            "compressionRatio": Double(compressionRatio), "dropped": dropped ?? NSNull(),
+        ], to: segmentFile)
+    }
 
     static func apple(_ text: AttributedString, isFinal: Bool) {
         guard isEnabled else { return }
@@ -164,7 +176,7 @@ enum DebugSettle {
         write(record.merging(["type": "settle"]) { old, _ in old })
     }
 
-    private static func write(_ object: [String: Any]) {
+    private static func write(_ object: [String: Any], to file: FileHandle? = file) {
         guard let file, var data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else { return }
         data.append(0x0A)
         lock.withLock { file.write(data) }
