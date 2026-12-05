@@ -12,7 +12,7 @@ round 6 fixed what it found, except C6, C8 and C9. Round 9 (2026-11-21) reviewed
 translator and the `--correct` feature; round 10 (the same day) fixed E1, E3, E4, E5 and E8 and
 measured E2. Round 11 (2026-11-28) brought over what the jp-reader project learned about
 Japanese readings (G1–G5). Round 12 (2026-12-05) restructured the output into caption events,
-ran `yap web`'s captioning in-process, fixed A5/R10, A6, J4, A3, S4, S7, C8, E7, C6, S1, C9, R13 and R7, and put the tests in CI. This
+ran `yap web`'s captioning in-process, fixed A5/R10, A6, J4, A3, S4, S7, C8, E7, C6, S1, C9, R13, R7 and E6, and put the tests in CI. This
 file lists what is **still open**, then a one-line record of what was fixed, then what was checked
 and is *not* a bug. The full write-ups of fixed findings, with their measurements, are in git
 history (`git log -p BUG.md`).
@@ -28,30 +28,11 @@ Nothing High is open.
 
 | ID | Severity | Area | One line |
 |---|---|---|---|
-| [E6](#e6) | Medium | Testing | The read-aloud fixture can't be reproduced: it needs a prototype flag that no longer exists |
 | [L9](#l9) | Medium | Quality | Reported: long lines occasionally go missing. Not reproduced yet |
 | [L2](#l2) | Low | Latency | Speech with no pause gets no final text for 10 s |
 | [R11](#r11) | Low | Memory | `--input` decodes the whole file into memory (≈96 MB for 25 minutes) |
 | [R12](#r12) | Low | Quality · VAD | With `--vad energy`, dialogue quieter than 2× the music bed isn't detected (old N1/N2) |
 | [B4](#b4) | Low | Translation | The translation source language always comes from `--locale` |
-
-<a id="e6"></a>
-### E6 — Medium: the read-aloud fixture can't be reproduced
-
-`Tests/readings.txt` is a good fixture — passages read by a speech synthesizer next to what yap
-heard, scored by `scripts/reading_cer.py`. But the runs in it were made with a prototype that no
-longer exists:
-
-```
---- YAP_DEBUG_TOPIC=1 .build/release/yap listen -l ja-JP --engine whisper --translate zh-Hans
-```
-
-`YAP_DEBUG_TOPIC` is gone from the source (only `YAP_DEBUG_TIMING` and `YAP_DEBUG_FILTERS` are
-left), and the header says so: *"Not a baseline without --topic."* The data can still be scored,
-but it can't be re-measured, and it doesn't measure the current code.
-
-Fix: re-run the passages with the current `yap` and replace the sections, so the fixture is a
-baseline again.
 
 <a id="l2"></a>
 ### L2 — Low: no final text for 10 s of speech without a pause
@@ -120,6 +101,7 @@ from a language other than the one being recognised. Fine until someone asks for
 
 | ID | Round | Was | Fix |
 |---|---|---|---|
+| E6 | 12 | `Tests/readings.txt`'s runs were made with the `--topic` prototype, which no longer exists, so the fixture couldn't be re-measured | `scripts/read_aloud.py` reads each passage with `say -v Kyoko`, plays it to yap with `--input`, and heads the run with its command. New baseline with default settings: 9.0% CER, 6.1% reading CER over the three passages (the `--topic` runs, with another voice: 8.5% and 5.1%, not comparable). |
 | C9 | 12 | Pieces of a line were joined with a space only between two ASCII characters, so "…" + "Hello" gave "…Hello" | `LineBuilder.needsSpace`: a space between any two non-Japanese pieces after a letter, digit or punctuation, except after an opening bracket or quote; never next to Japanese. |
 | R13 | 12 | Whisper ends a very short utterance early: a 0.43 s 「はい」 became a 0.2 s cue | A cue shorter than 1 s is lengthened to 1 s, never into the next cue. Subtitle output holds each cue until the next one arrives, so live SRT/VTT is written one cue late. |
 | R7 | 12 | With `--reading` and `--translate`, a subtitle cue had three lines | WebVTT puts the reading in ruby above the kanji, keeping a cue to two lines. SRT has no ruby and keeps the reading on its own line. |
