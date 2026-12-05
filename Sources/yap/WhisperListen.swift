@@ -219,7 +219,15 @@ extension Listen {
             let length = audio.count
             let text = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { return }
-            if let reason = WhisperFilter.unreliability(of: segment, vocabulary: vocabulary) {
+            let base = Double(offset) / sampleRate
+            // For a short utterance Whisper can place the end well past the audio it was given (its
+            // window is padded to 30 s), overlapping the next line
+            let end = base + min(Double(segment.end), Double(length) / sampleRate)
+            let start = min(base + Double(segment.start), end)
+            let unreliability = WhisperFilter.unreliability(of: segment, vocabulary: vocabulary)
+            DebugSettle.segment(text, start: start, end: end, avgLogprob: segment.avgLogprob,
+                                compressionRatio: segment.compressionRatio, dropped: unreliability)
+            if let reason = unreliability {
                 DebugFilters.dropped(text, reason: reason)
                 return
             }
@@ -243,11 +251,7 @@ extension Listen {
             }
             recentFinals = Array((recentFinals + [text]).suffix(3))
             previousLine = text
-            let base = Double(offset) / sampleRate
-            // For a short utterance Whisper can place the end well past the audio it was given (its
-            // window is padded to 30 s), overlapping the next line
-            let end = base + min(Double(segment.end), Double(length) / sampleRate)
-            output.add(text, start: min(base + Double(segment.start), end), end: end)
+            output.add(text, start: start, end: end)
         }
 
         // Transcribe each utterance once, unless Whisper's own tentative text is the only live feedback
@@ -569,7 +573,10 @@ final class ApplePreview: @unchecked Sendable {
 
     /// Recognized text for audio after `time` seconds.
     func text(after time: Double) -> String {
-        let (finals, volatile, consumed) = lock.withLock { (finals, volatile, volatileConsumed) }
+        // Typed out: Swift 6.3 can't infer the tuple and crashes ("failed to produce diagnostic")
+        let (finals, volatile, consumed): ([AttributedString], AttributedString, Int) = lock.withLock {
+            (finals, volatile, volatileConsumed)
+        }
         let text = finals.map { Self.words(in: $0, after: time) }.joined()
             + String(volatile.characters).dropFirst(consumed)
         return String(text.drop { Self.isPunctuation($0) })
