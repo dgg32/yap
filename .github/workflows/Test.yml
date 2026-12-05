@@ -23,7 +23,22 @@ jobs:
           key: spm-${{ runner.os }}-${{ hashFiles('Package.resolved') }}
           restore-keys: spm-${{ runner.os }}-
       - name: Build
-        # An expression the type checker can't solve fails after 60 s, naming it, instead of 10 minutes
-        run: swift build --build-tests -Xswiftc -Xfrontend -Xswiftc -solver-expression-time-threshold=60
+        # Swift 6.3 has hung on this code for over 30 minutes. After 10, show what each compiler
+        # process is compiling, and where it is, then fail.
+        run: |
+          swift build --build-tests -Xswiftc -Xfrontend -Xswiftc -solver-expression-time-threshold=60 &
+          build=$!
+          for _ in $(seq 120); do
+            kill -0 $build 2>/dev/null || { wait $build; exit $?; }
+            sleep 5
+          done
+          echo "::error::The build is still running after 10 minutes"
+          for pid in $(pgrep -x swift-frontend); do
+            echo "=== swift-frontend $pid"
+            ps -o args= -p $pid | tr ' ' '\n' | grep -A1 -E '^-primary-file$' | grep '\.swift$' || true
+            sample $pid 3 -mayDie 2>/dev/null | grep -E 'swift::|llvm::' | head -40 || true
+          done
+          kill $build
+          exit 1
       - name: Test
         run: swift test --skip-build
