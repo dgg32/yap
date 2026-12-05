@@ -34,11 +34,25 @@ import Testing
 
     @Test func translationIsSharedOutOverCues() {
         let english = "If you bring back the head of Athena, I will free you from the world of death and give you eternal life."
-        let pieces = splitEvenly(english, into: 3)
+        let pieces = shareOut(english, over: ["一二三四五六七八", "一二三四五六七八", "一二三四五六七八"])
         #expect(pieces.count == 3)
-        #expect(pieces.compactMap { $0 }.joined(separator: " ") == english)
-        #expect(splitEvenly("ハーデスを倒せ", into: 1) == ["ハーデスを倒せ"])
-        #expect(splitEvenly("短い", into: 4).count == 4)
+        #expect(pieces.joined(separator: " ") == english)
+        // The cut after the comma is close enough to a third to win
+        #expect(pieces.first == "If you bring back the head of Athena,")
+        #expect(shareOut("ハーデスを倒せ", over: ["ハーデスを倒せ"]) == ["ハーデスを倒せ"])
+        let chinese = shareOut("经济差距只会扩大，工人和黑帮都没有钱。", over: ["経済格差は広がるばかりで、", "労働者もヤクザも金がない。"])
+        #expect(chinese.joined() == "经济差距只会扩大，工人和黑帮都没有钱。")
+        #expect(chinese.first == "经济差距只会扩大，")
+    }
+
+    /// Measured on a drama clip: the cut goes where the first cue's sentence ends, not at the comma
+    /// nearer the middle of the translation.
+    @Test func translationIsCutWhereTheCueSentenceEnds() {
+        let pieces = shareOut(
+            "职员上来做了50多年的金库书。 托你的福，即使是大臣级别的政治家也不懂头脑。",
+            over: ["職員が上り詰めて50年以上金庫本をやっている。", "おかげで大臣クラスの政治家でも頭がわからない。"]
+        )
+        #expect(pieces == ["职员上来做了50多年的金库书。", "托你的福，即使是大臣级别的政治家也不懂头脑。"])
     }
 
     @Test(arguments: [20, 40])

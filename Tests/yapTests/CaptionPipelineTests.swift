@@ -129,3 +129,86 @@ final class RecordingSink: CaptionSink {
         #expect(!listen.correct && !listen.reading)
     }
 }
+
+/// Text and subtitle output build, translate and read the same lines (A5/R10).
+@MainActor
+@Suite struct SameUnitTests {
+    /// Whisper lines: (text, start, end), each committed on its own without a long pause.
+    static let whisperLines: [(String, Double, Double)] = [
+        ("経済格差は広がるばかりで", 0, 2), ("労働者もヤクザも金がない。", 2.5, 4.5), ("この町に", 6, 7), ("大泥棒が降り立った。", 7.2, 9),
+    ]
+
+    func run(_ layout: CaptionAssembler.Layout) async -> [String] {
+        let sink = RecordingSink()
+        let assembler = CaptionAssembler(layout: layout, sink: sink)
+        assembler.showsReading = true
+        for (text, start, end) in Self.whisperLines {
+            assembler.add(text, start: start, end: end)
+            await assembler.commit(upTo: end, endsLine: false)
+        }
+        await assembler.finish()
+        return sink.events
+    }
+
+    @Test func subtitleCuesAreCutFromTheSameLinesAsText() async {
+        let lines = await run(.lines).filter { $0.hasPrefix("line") }
+        #expect(lines == ["line 1 経済格差は広がるばかりで労働者もヤクザも金がない。", "line 2 この町に大泥棒が降り立った。"])
+        // With room for whole lines, each line is one cue spanning its Whisper lines
+        let cues = await run(.cues(maxLength: 40)).filter { $0.hasPrefix("cue") }
+        #expect(cues == ["cue 0.0-4.5 経済格差は広がるばかりで労働者もヤクザも金がない。", "cue 6.0-9.0 この町に大泥棒が降り立った。"])
+    }
+
+    @Test func cueTimesFollowTheWhisperLines() async {
+        let cues = await run(.cues(maxLength: 14)).filter { $0.hasPrefix("cue") }
+        // Cut where the Whisper lines meet, so the first cue ends when the first line ends, and the
+        // second starts when the second line starts, not during the pause between them
+        #expect(cues.first == "cue 0.0-2.0 経済格差は広がるばかりで")
+        #expect(cues.dropFirst().first == "cue 2.5-4.5 労働者もヤクザも金がない。")
+    }
+
+    @Test func timelineBoundaries() {
+        // "ab" heard 0–1 s, then a joining space, then "cd" heard 3–5 s
+        let timeline = CueTimeline(spans: [(0..<2, 0, 1), (3..<5, 3, 5)])
+        #expect(timeline.time(atCharacter: 1, startingCue: true) == 0.5)
+        #expect(timeline.time(atCharacter: 2, startingCue: false) == 1)
+        #expect(timeline.time(atCharacter: 2, startingCue: true) == 3)
+        #expect(timeline.time(atCharacter: 3, startingCue: true) == 3)
+        #expect(timeline.time(atCharacter: 4, startingCue: false) == 4)
+        #expect(timeline.time(atCharacter: 9, startingCue: false) == 5)
+    }
+
+    @Test func shortTranslationIsSharedByNeighbouringCues() {
+        #expect(shareOut("Yes.", over: ["はい", "そう"]) == ["Yes.", "Yes."])
+        #expect(shareOut("Go now", over: ["行", "け", "今"]) == ["Go", "Go", "now"])
+        let english = "If you bring back the head of Athena, I will free you from the world of death."
+        #expect(shareOut(english, over: ["一二三", "一二三", "一二三"]).joined(separator: " ") == english)
+        // A long word is never cut, even when it makes the pieces uneven
+        #expect(shareOut("Unbelievable, really.", over: ["信じられない、", "本当に。"]) == ["Unbelievable,", "really."])
+    }
+}
+
+@MainActor
+@Suite struct CueReadingTests {
+    /// Each cue's reading is its share of the whole line's reading, as text output shows it.
+    @Test func cueReadingsAreCutFromTheLineReading() async {
+        let sink = ReadingSink()
+        let assembler = CaptionAssembler(layout: .cues(maxLength: 14), sink: sink)
+        assembler.showsReading = true
+        assembler.add("経済格差は広がるばかりで労働者もヤクザも金がない。", start: 0, end: 4)
+        await assembler.commit(upTo: 4, endsLine: true)
+        await assembler.finish()
+        let line = "経済格差は広がるばかりで労働者もヤクザも金がない。"
+        #expect(sink.readings.joined() == JapaneseReading.hiragana(line))
+        #expect(sink.readings.count > 1)
+    }
+}
+
+@MainActor
+final class ReadingSink: CaptionSink {
+    var wantsLiveText: Bool { false }
+    private(set) var readings: [String] = []
+
+    func handle(_ event: CaptionEvent) {
+        if case let .cue(cue) = event { readings.append(cue.reading ?? "") }
+    }
+}

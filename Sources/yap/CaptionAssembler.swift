@@ -50,6 +50,8 @@ final class CaptionAssembler {
         defer { appleSinceLineEnd = rest }
         return appleSinceLineEnd
     }
+    /// Where each Whisper line sits in the text line in progress, to time the cues cut from it.
+    private var openSpans: [(characters: Range<Int>, start: Double, end: Double)] = []
     /// Emits subtitle cues in order, each once its translation is ready, without holding up the captions.
     private var writing: Task<Void, Never>?
 
@@ -103,7 +105,7 @@ final class CaptionAssembler {
         }
         if endsLine, lines.isEmpty, line.openWidth > 0 {
             await waitForNote(until: noteDeadline)
-            if let ended = line.endLine() { emitLine(ended, appleHeard: takeAppleSinceLineEnd(keeping: "")) }
+            if let ended = line.endLine() { lineEnded(ended, appleHeard: takeAppleSinceLineEnd(keeping: "")) }
         }
         render()
     }
@@ -116,11 +118,23 @@ final class CaptionAssembler {
         return JapaneseReading.hiragana(text, pins: pins)
     }
 
-    /// Emits a line event, and for an ended line starts on its notes.
-    private func emitLine(_ event: CaptionEvent, appleHeard: String) {
-        sink.handle(event)
-        if case let .line(id, text) = event {
+    /// A line ended (`event` is `.line`). With the lines layout it's emitted and its notes follow; with
+    /// the cues layout it's corrected, translated and read as a whole, then emitted as cues.
+    private func lineEnded(_ event: CaptionEvent, appleHeard: String) {
+        let timeline = CueTimeline(spans: openSpans)
+        openSpans = []
+        guard case let .line(id, text) = event else { return }
+        switch layout {
+        case .lines:
+            sink.handle(event)
             emitNotes(for: text, line: id, appleHeard: appleHeard)
+        case let .cues(maxLength):
+            let previous = writing
+            writing = Task {
+                await Self.waitCancellingWith(previous)
+                guard !Task.isCancelled else { return }
+                await emitCues(text, timeline: timeline, maxLength: maxLength, appleHeard: appleHeard)
+            }
         }
     }
 
@@ -196,105 +210,137 @@ final class CaptionAssembler {
     }
 
     func finish() async {
-        switch layout {
-        case .lines:
-            if let event = line.clearTentative() { sink.handle(event) }
-            await Self.waitCancellingWith(note)
-            if let ended = line.endLine() {
-                emitLine(ended, appleHeard: takeAppleSinceLineEnd(keeping: ""))
-                await Self.waitCancellingWith(note)
-            }
-        case .cues:
-            await Self.waitCancellingWith(writing)
+        if let event = line.clearTentative() { sink.handle(event) }
+        await Self.waitCancellingWith(note)
+        if let ended = line.endLine() {
+            lineEnded(ended, appleHeard: takeAppleSinceLineEnd(keeping: ""))
         }
+        await Self.waitCancellingWith(note)
+        await Self.waitCancellingWith(writing)
         sink.handle(.finished)
     }
 
+    /// Adds a final Whisper line to the text line in progress, which ends at the end of a sentence, a
+    /// long pause or 80 columns. Both layouts build lines the same way, so text and subtitle output
+    /// correct, translate and read the same unit.
     private func write(
         _ text: String, start: Double, end: Double, endsLine: Bool, noteDeadline: ContinuousClock.Instant,
         appleHeard: String, isLastOfCommit: Bool
     ) async {
-        switch layout {
-        case .lines:
-            let endsSentence = text.last.map { "。！？!?…".contains($0) } ?? false
-            // 80 columns, not characters: a Japanese character takes two
-            let endsLine = endsLine || endsSentence || line.openWidth + displayWidth(of: text) > 80
-            if endsLine { await waitForNote(until: noteDeadline) }
+        let endsSentence = text.last.map { "。！？!?…".contains($0) } ?? false
+        // 80 columns, not characters: a Japanese character takes two
+        let endsLine = endsLine || endsSentence || line.openWidth + displayWidth(of: text) > 80
+        if endsLine { await waitForNote(until: noteDeadline) }
+        let event = line.appendFinal(text, endsLine: endsLine)
+        // The Whisper line is the end of the text line so far (after a space, if one was put before it)
+        let lineLength: Int = switch event {
+        case let .live(final, _): final.count
+        case let .line(_, text): text.count
+        default: 0
+        }
+        openSpans.append((max(0, lineLength - text.count)..<lineLength, start, end))
+        if case .line = event {
             // Ending partway through the commit: the rest of its Apple text belongs to the next line too
-            let event = line.appendFinal(text, endsLine: endsLine)
-            if case .line = event {
-                emitLine(event, appleHeard: takeAppleSinceLineEnd(keeping: isLastOfCommit ? "" : appleHeard))
-            } else {
-                sink.handle(event)
-            }
-        case let .cues(maxLength):
-            appleSinceLineEnd = ""
-            let previous = writing
-            writing = Task {
-                await Self.waitCancellingWith(previous)
-                guard !Task.isCancelled else { return }
-                await emitCues(text, start: start, end: end, maxLength: maxLength, appleHeard: appleHeard)
-            }
+            lineEnded(event, appleHeard: takeAppleSinceLineEnd(keeping: isLastOfCommit ? "" : appleHeard))
+        } else if case .lines = layout {
+            sink.handle(event)
         }
     }
 
-    private func emitCues(_ heard: String, start: Double, end: Double, maxLength: Int, appleHeard: String) async {
-        // Correct and translate the whole line, then split it into cues and share the translation out over them
+    /// Corrects, translates and reads the whole line, then splits it into cues timed by the Whisper
+    /// lines it was made of, and shares the translation and the reading out over them.
+    private func emitCues(_ heard: String, timeline: CueTimeline, maxLength: Int, appleHeard: String) async {
         var text = heard
         var translation: String?
-        var lineReading: AlignedReading?
+        var llmReading: AlignedReading?
         if let translator {
             let result = await translator.process(heard, appleHeard: appleHeard)
             text = result.text
             translation = result.translation
-            lineReading = result.reading.flatMap { $0.text == result.text ? $0 : nil }
+            llmReading = result.reading.flatMap { $0.text == result.text ? $0 : nil }
         }
-        let cues = splitCaption(text, start: start, end: end, maxLength: maxLength)
-        var translations: [String?] = Array(repeating: nil, count: cues.count)
-        if let translation {
-            translations = splitEvenly(translation, into: cues.count)
-        }
-        // Where each cue sits in the line, to give it its share of the LLM's reading
-        let characters = Array(text)
-        var cursor = 0
+        // The line's reading, as text output shows it: the LLM's, or else the dictionary's for the whole line
+        let lineReading = llmReading ?? reading(of: text).flatMap { AlignedReading(text: text, reading: $0) }
+        // Cut by character offsets (a time range of 0...count gives them back), then timed by the timeline.
+        // A correction can change the line's length a little, so offsets are scaled to the heard line.
+        let cues = splitCaption(text, start: 0, end: Double(text.count), maxLength: maxLength)
+        let scale = text.isEmpty ? 1 : Double(heard.count) / Double(text.count)
+        let translations: [String?] = translation.map { shareOut($0, over: cues.map(\.text)) } ?? Array(repeating: nil, count: cues.count)
         for (cue, translation) in zip(cues, translations) {
-            var cueReading = reading(of: cue.text)
-            if let lineReading, cueReading != nil {
-                let piece = Array(cue.text)
-                if let start = (cursor...max(cursor, characters.count - piece.count)).first(where: {
-                    $0 + piece.count <= characters.count && Array(characters[$0..<$0 + piece.count]) == piece
-                }) {
-                    cueReading = lineReading.reading(ofCharacters: start..<start + piece.count)
-                    cursor = start + piece.count
-                }
+            var cueReading: String?
+            if showsReading, JapaneseReading.hasKanji(cue.text) {
+                cueReading = lineReading.map { $0.reading(ofCharacters: Int(cue.start)..<Int(cue.end)) } ?? reading(of: cue.text)
             }
             let timeRange = CMTimeRange(
-                start: CMTime(seconds: cue.start, preferredTimescale: 1000),
-                end: CMTime(seconds: cue.end, preferredTimescale: 1000)
+                start: CMTime(seconds: timeline.time(atCharacter: cue.start * scale, startingCue: true), preferredTimescale: 1000),
+                end: CMTime(seconds: timeline.time(atCharacter: cue.end * scale, startingCue: false), preferredTimescale: 1000)
             )
             sink.handle(.cue(Cue(timeRange: timeRange, text: cue.text, reading: cueReading, translation: translation)))
         }
     }
 }
 
-// MARK: - Cue splitting
+// MARK: - CueTimeline
 
-/// Splits `text` into `count` pieces of similar length at word boundaries.
-func splitEvenly(_ text: String, into count: Int) -> [String?] {
-    guard count > 1 else { return [text] }
-    let pieceLength = (text.count + count - 1) / count
-    var pieces: [String?] = splitCaption(text, start: 0, end: 1, maxLength: max(1, pieceLength)).map(\.text)
-    while pieces.count > count {
-        let last = pieces.removeLast() ?? ""
-        let previous = pieces.removeLast() ?? ""
-        let separator = previous.last?.isASCII == true && last.first?.isASCII == true ? " " : ""
-        pieces.append(previous + separator + last)
+/// The Whisper lines a text line was made of: which characters of it each one is, and its audio. Gives
+/// the time at any character, so a cue cut from the line starts and ends where its words were heard.
+struct CueTimeline {
+    var spans: [(characters: Range<Int>, start: Double, end: Double)]
+
+    /// The time at character `offset`, spread evenly over the Whisper line it's in. At the boundary
+    /// between two Whisper lines, a cue's start is when the next one starts and a cue's end is when the
+    /// previous one ends, so no cue is shown over the pause between them.
+    func time(atCharacter offset: Double, startingCue: Bool) -> Double {
+        for span in spans where startingCue ? offset < Double(span.characters.upperBound) : offset <= Double(span.characters.upperBound) {
+            let lower = Double(span.characters.lowerBound)
+            guard offset > lower, !span.characters.isEmpty else { return span.start }
+            return span.start + (span.end - span.start) * (offset - lower) / Double(span.characters.count)
+        }
+        return spans.last?.end ?? 0
     }
-    while pieces.count < count {
-        pieces.append(nil)
-    }
-    return pieces
 }
+
+/// `translation` split at word boundaries (which `NLTokenizer` finds for Chinese too) into one piece per
+/// cue, each as long as its cue in proportion, preferring cuts after the end of a sentence, then after
+/// other punctuation. A word is never cut: when there are fewer words than cues ("Yes." over two),
+/// neighbouring cues share one.
+func shareOut(_ translation: String, over cues: [String]) -> [String] {
+    let count = cues.count
+    guard count > 1 else { return [translation] }
+    // Each word with the spaces and punctuation after it, so the words put together are the translation
+    let tokenizer = NLTokenizer(unit: .word)
+    tokenizer.string = translation
+    var starts = [translation.startIndex]
+    tokenizer.enumerateTokens(in: translation.startIndex..<translation.endIndex) { range, _ in
+        if range.lowerBound > starts.last! { starts.append(range.lowerBound) }
+        return true
+    }
+    let words = zip(starts, starts.dropFirst() + [translation.endIndex]).map { String(translation[$0..<$1]) }
+    let trimmed = { (text: String) in text.trimmingCharacters(in: .whitespacesAndNewlines) }
+    guard words.count > count else {
+        return (0..<count).map { trimmed(words[$0 * words.count / count]) }
+    }
+    // Cut before word `index`, nearest each evenly spaced target, leaving a word for every piece after it
+    var ends = [0]
+    var lengthBefore = [0]
+    for word in words { lengthBefore.append(lengthBefore.last! + word.count) }
+    let cueLengths = cues.map { max(1, $0.count) }
+    let cueTotal = Double(cueLengths.reduce(0, +))
+    for piece in 1..<count {
+        let target = Double(lengthBefore.last!) * Double(cueLengths.prefix(piece).reduce(0, +)) / cueTotal
+        let candidates = (ends.last! + 1)...(words.count - (count - piece))
+        func cost(_ index: Int) -> Double {
+            let last = trimmed(words[index - 1]).last
+            let bonus = last.map { "。！？.!?".contains($0) } == true ? 6.0 : last?.isPunctuation == true ? 3 : 0
+            return abs(Double(lengthBefore[index]) - target) - bonus
+        }
+        ends.append(candidates.min { cost($0) < cost($1) }!)
+    }
+    ends.append(words.count)
+    return zip(ends, ends.dropFirst()).map { trimmed(words[$0..<$1].joined()) }
+}
+
+// MARK: - Cue splitting
 
 /// Splits a caption longer than `maxLength` characters into evenly sized pieces at word boundaries
 /// (which `NLTokenizer` finds for Japanese too), and divides its time range in proportion to each

@@ -11,7 +11,8 @@ was a code read-through for errors, stray edits and logic errors rather than a f
 round 6 fixed what it found, except C6, C8 and C9. Round 9 (2026-11-21) reviewed the LLM
 translator and the `--correct` feature; round 10 (the same day) fixed E1, E3, E4, E5 and E8 and
 measured E2. Round 11 (2026-11-28) brought over what the jp-reader project learned about
-Japanese readings (G1–G5). This
+Japanese readings (G1–G5). Round 12 (2026-12-05) restructured the output into caption events,
+ran `yap web`'s captioning in-process and fixed A5/R10 and A6. This
 file lists what is **still open**, then a one-line record of what was fixed, then what was checked
 and is *not* a bug. The full write-ups of fixed findings, with their measurements, are in git
 history (`git log -p BUG.md`).
@@ -35,8 +36,6 @@ Nothing High is open.
 | [S4](#s4) | Medium | Quality · filters | The filters can't be turned off, and the confidence thresholds are tuned for English |
 | [L9](#l9) | Medium | Quality | Reported: long lines occasionally go missing. Not reproduced yet |
 | [L2](#l2) | Low | Latency | Speech with no pause gets no final text for 10 s |
-| [A5](#a5) | Low | Quality · output | Text output and subtitle output read and translate different units (also R10) |
-| [A6](#a6) | Low | Quality · translation | A cue can end up with no translation when the translation is short |
 | [R7](#r7) | Low | Output | With `--reading` and `--translate`, an SRT cue has three lines; many players show two |
 | [R11](#r11) | Low | Memory | `--input` decodes the whole file into memory (≈96 MB for 25 minutes) |
 | [R12](#r12) | Low | Quality · VAD | With `--vad energy`, dialogue quieter than 2× the music bed isn't detected (old N1/N2) |
@@ -163,21 +162,6 @@ is none. The Silero VAD finds pauses under music, so this only affects genuinely
 speech. The README documents it. Kept as a known trade-off: cutting earlier gives Whisper less
 context.
 
-<a id="a5"></a>
-### A5 / R10 — Low: text and subtitle output use different units
-
-Text output reads and translates the whole assembled line (a sentence). Subtitle output
-translates each Whisper line and splits the English over its cues at word boundaries, and reads
-each cue separately. So the same audio gets different translations and readings in `yap listen`
-and `yap listen --srt`.
-
-<a id="a6"></a>
-### A6 — Low: some cues have no translation
-
-`splitEvenly` pads with `nil` when the translation has fewer words than there are cues (for
-example "Yes." over two cues). Repeating the last piece, or merging the cue's translation into
-its neighbour, would avoid an untranslated cue.
-
 <a id="r7"></a>
 ### R7 — Low: three-line SRT cues
 
@@ -269,6 +253,8 @@ make it testable.
 
 | ID | Round | Was | Fix |
 |---|---|---|---|
+| A5 / R10 | 12 | Text output read and translated whole sentences; subtitle output translated each Whisper line and read each cue on its own, so `yap listen` and `yap listen --srt` gave the same audio different translations and readings | Both layouts build lines with the same rule (sentence end, long pause, 80 columns). Subtitle output corrects, translates and reads each line once, then cuts it into cues: a cue's time comes from the Whisper lines it was made of (`CueTimeline`; at a boundary a cue starts when the next one starts, so none is shown over the pause), and its reading is its share of the line's reading. Text output is unchanged on two drama clips. Subtitle cues now wait for the end of the line rather than each Whisper line, which on those clips was the same moment. |
+| A6 | 12 | A short translation over several cues: the report said a cue was left without one, but `splitEvenly` actually cut inside words to make enough pieces ("Yes." over two cues: 「Ye」「s.」) | `shareOut` cuts only between words. Pieces are sized in proportion to their cues and prefer the end of a sentence, then other punctuation, so 托你的福 (おかげで) goes with the cue that starts with おかげで, as on a drama clip where an even split put it on the cue before. With fewer words than cues, neighbouring cues share a word. |
 | G1 | 11 | `--reading` came only from macOS's tokenizer, which gets counters, dates and context readings wrong (1日 1か, 4文目 4あやめ, 担がされる たん, 人気のない にんき, 派遣の方 ほう): 17 of 35 right on the new `Tests/reading_golden.txt` | With `--translator llm` or `--correct`, the same request returns a `reading`. The model gets the dictionary's reading of each kanji word and changes only the wrong ones, as jp-reader's AI check picks among dictionary readings. Measured: 29–34/35 with glm-5.3-flash, 33–34 with gpt-6-luna. Two other prompts were rejected: the whole line's dictionary reading as a hint (26/35, the model copied its mistakes), and no hint (32/35, but about 17 ordinary words misread in 80 corpus sentences: 罪 つい, 執務室 しむしつ). `AlignedReading` refuses a reading that changes anything but the kanji (and digits next to them), so the model can't rewrite the line under cover of reading it. The dictionary's reading is the fallback. |
 | G2 | 11 | Names fixed by `--correct` were forgotten once they left the 4 lines of context, and the LLM never saw the vocabulary | The session's fixes (構成→更生) and context readings of two-kanji words (正道=まさみち) go with every request, the most recent 30 of each (jp-reader's 前出). The LLM gets the vocabulary terms. Words the model read as the dictionary does in the same line aren't remembered, and neither are numbers (一九九五年). |
 | G3 | 11 | No way to fix how a name is read | `--vocabulary` lines take `term=reading` (一輝=かずき), like jp-reader's 📌 pins. The pin applies to the dictionary's reading, to `soundsAlike` (a fix is kept if the sounds match with the pins or without them: 和樹 → 一輝), and to the prompt. |
