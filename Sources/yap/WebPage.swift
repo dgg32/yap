@@ -67,7 +67,7 @@ section:first-of-type .session-head { margin-top: 0; }
 
 .line { padding: 10px 0 14px; border-bottom: 1px solid color-mix(in srgb, var(--line) 50%, transparent); }
 .orig { font-size: var(--size); line-height: 1.75; font-weight: 500; }
-.orig rt { font-size: .45em; color: var(--ruby); font-weight: 400; }
+.orig rt { font-size: .45em; color: var(--ruby); font-weight: 400; -webkit-user-select: none; user-select: none; }
 body.no-ruby .orig rt { display: none; }
 .heard { font-size: calc(var(--size) * .5); color: var(--muted); margin-top: 2px; }
 .heard::before { content: "✎ heard: "; color: var(--fix); }
@@ -79,7 +79,7 @@ body.no-trans .trans { display: none; }
   content: "···"; color: var(--faint); letter-spacing: .2em; animation: pulse 1s infinite;
 }
 .line.pending.no-notes .trans:empty::after { content: none; }
-.copy { float: right; opacity: 0; font-size: 12px; padding: 2px 8px; margin-top: 6px; }
+.copy { -webkit-user-select: none; user-select: none; float: right; opacity: 0; font-size: 12px; padding: 2px 8px; margin-top: 6px; }
 .line:hover .copy { opacity: .8; }
 
 #live { font-size: var(--size); line-height: 1.75; min-height: calc(var(--size) * 1.8); padding: 10px 0; }
@@ -314,9 +314,16 @@ $("captionMode").onclick = () => { prefs.caption = !prefs.caption; applyPrefs();
 applyPrefs();
 
 // ---------- Scrolling ----------
-let follow = true;
+// Follow the newest line until the reader scrolls up; follow again once they're back at the bottom.
+// Judged by the direction of the scroll, not by a distance from the end: with a wide margin, a reader
+// scrolling up a little stayed "near the end" and the next live update pulled them back down.
+let follow = true, lastTop = 0;
 transcript.addEventListener("scroll", () => {
-  follow = transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight < 120 + window.innerHeight * 0.4;
+  const top = transcript.scrollTop;
+  const atEnd = transcript.scrollHeight - top - transcript.clientHeight < 40;
+  if (atEnd) follow = true;
+  else if (top < lastTop) follow = false;
+  lastTop = top;
   $("jump").classList.toggle("show", !follow);
 });
 function scrollToEnd(force) {
