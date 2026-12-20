@@ -60,6 +60,9 @@ import Testing
         #expect(LLMTranslator.clean("“谢谢。”") == "谢谢。")
         #expect(LLMTranslator.clean("「你好」") == "你好")
         #expect(LLMTranslator.clean("  请。 \n") == "请。")
+        // E9: a line that is quoted as a whole keeps its quotes when the model echoes them
+        #expect(LLMTranslator.clean("「そうか」", keepingQuotesOf: "「そうか」") == "「そうか」")
+        #expect(LLMTranslator.clean("「そうか」", keepingQuotesOf: "そうか") == "そうか")
         // Quotes that aren't around the whole reply stay
         #expect(LLMTranslator.clean("“好”他说，“走吧”") == "“好”他说，“走吧”")
     }

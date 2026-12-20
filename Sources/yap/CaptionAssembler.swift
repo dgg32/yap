@@ -33,6 +33,8 @@ final class CaptionAssembler {
     private var line = LineBuilder()
     /// Audio before this time (in seconds) already has final text.
     private var committedTime = 0.0
+    /// Where the last line written ends (in seconds).
+    private var writtenEnd = 0.0
     /// Whisper's final lines for the audio since the last commit.
     private var pending: [(text: String, start: Double, end: Double)] = []
     /// Reports the notes (correction, reading, translation) of the last ended text line once they
@@ -110,7 +112,13 @@ final class CaptionAssembler {
         let noteDeadline = ContinuousClock.now + noteWait
         for (index, line) in lines.enumerated() {
             let isLast = index == lines.count - 1
-            await write(line.text, start: line.start, end: line.end, endsLine: endsLine && isLast, noteDeadline: noteDeadline,
+            // A decode's audio runs a little past its speech, and the next utterance's starts a little
+            // before its own (the lead-in), so Whisper can time a line to start before the last one
+            // ended. Cues are shown one at a time, so a line starts where the last one ended at the earliest.
+            let start = max(line.start, writtenEnd)
+            let end = max(line.end, start)
+            writtenEnd = end
+            await write(line.text, start: start, end: end, endsLine: endsLine && isLast, noteDeadline: noteDeadline,
                         appleHeard: appleHeard, isLastOfCommit: isLast, upcoming: lines[(index + 1)...].map(\.text))
         }
         if endsLine, lines.isEmpty, line.openWidth > 0 {

@@ -71,9 +71,18 @@ struct PreviewText {
             func letters(_ text: String) -> Int { text.filter { !Self.isPunctuation($0) }.count }
 
             // Apple's final results for this audio
-            let finalsText = finals.map {
-                String(Self.words(in: $0, after: start).dropLast(Self.words(in: $0, after: end).count))
-            }.joined()
+            let finalPieces = finals.map { final in
+                let after = Self.words(in: final, after: end)
+                return (this: String(Self.words(in: final, after: start).dropLast(after.count)), after: after)
+            }
+            let finalsText = finalPieces.map(\.this).joined()
+            // A final result that goes on past `end` without punctuation at the cut is cut mid-sentence.
+            // Live, Apple's text at the end of a commit is usually still volatile; in --replay it's all
+            // final (BUG.md R15).
+            let finalRunsOn = finalPieces.contains { piece in
+                guard let last = piece.this.last, let next = piece.after.first else { return false }
+                return !Self.isPunctuation(last) && !Self.isPunctuation(next)
+            }
 
             // Apple's volatile text for this audio, by time estimate
             let characters = Array(volatile.characters)
@@ -114,7 +123,7 @@ struct PreviewText {
                 && (estimatedCut < characters.count || (rangeEnd ?? 0) >= end - 0.5)
 
             if fallsBack {
-                if mayWait, unfinished, end - start < 8 {
+                if mayWait, unfinished || finalRunsOn, end - start < 8 {
                     waits = true
                     waited = true
                     return (heard, nil, true)

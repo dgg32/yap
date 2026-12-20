@@ -84,6 +84,7 @@ final class ProcessTapAudioSource: LiveAudioSource, @unchecked Sendable {
             }
             stopDevice()
         }
+        delegate.stopSilencePadding()
     }
 
     // MARK: Private

@@ -1,4 +1,5 @@
 import Foundation
+import NaturalLanguage
 
 // MARK: - VocabularySelection
 
@@ -27,13 +28,28 @@ struct VocabularySelection {
             .filter { !$0.isPunctuation && !$0.isWhitespace && !$0.isSymbol }
     }
 
-    /// The terms written in `heard`, or whose reading of at least two kana appears in its reading.
+    /// The terms written in `heard`, or heard by sound: a reading of three kana or more anywhere in its
+    /// reading, a two-kana one only as the reading of a word written in kanji or katakana. Two kana
+    /// turn up inside everyday words (アリ in ありません, はら in はらはら); a name heard as another
+    /// spelling of itself (野木 for 乃木) is a word of its own.
     func terms(heardIn heard: String) -> [String] {
         guard !heard.isEmpty else { return [] }
         let sound = Self.reading(of: heard, pins: pins)
+        lazy var wordSounds = Set(Self.words(in: heard)
+            .filter { !$0.unicodeScalars.allSatisfy { (0x3041...0x309F).contains($0.value) } }
+            .map { Self.reading(of: $0, pins: pins) })
         return terms.filter { term, reading in
-            heard.contains(term) || (reading.count >= 2 && sound.contains(reading))
+            if heard.contains(term) { return true }
+            if reading.count >= 3 { return sound.contains(reading) }
+            return reading.count == 2 && wordSounds.contains(reading)
         }.map(\.term)
+    }
+
+    private static func words(in text: String) -> [String] {
+        let tokenizer = NLTokenizer(unit: .word)
+        tokenizer.string = text
+        tokenizer.setLanguage(.japanese)
+        return tokenizer.tokens(for: text.startIndex..<text.endIndex).map { String(text[$0]) }
     }
 }
 

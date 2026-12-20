@@ -84,9 +84,11 @@ struct UtteranceSegmenter {
 
         guard let speechStart = activity.firstSpeech(in: offset..<end).map({ $0 - offset }) else {
             // The current line ends once the speaker has been quiet for a while
+            // The tail kept for the lead-in isn't committed: it may be decoded as the next utterance's start
+            let dropUpTo = end - samples(max(0.3, leadIn))
             return .silence(
-                dropUpTo: end - samples(max(0.3, leadIn)),
-                commitUpTo: Double(end) / sampleRate - 0.3,
+                dropUpTo: dropUpTo,
+                commitUpTo: Double(dropUpTo) / sampleRate,
                 endsLine: end - lastSpeechEnd >= samples(0.8)
             )
         }

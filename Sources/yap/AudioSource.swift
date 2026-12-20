@@ -70,6 +70,7 @@ final class SystemAudioSource: LiveAudioSource, @unchecked Sendable {
 
     func stop() async {
         try? await stream.stopCapture()
+        delegate.stopSilencePadding()
     }
 }
 

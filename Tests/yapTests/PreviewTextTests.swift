@@ -27,6 +27,15 @@ import Testing
         timed([(text, start, end)])
     }
 
+    /// R15: in --replay Apple's text is all final. A fallback cut inside a final sentence waits for the
+    /// rest, as it does when the text is volatile, instead of coming out as 「この」 then 「銀行」.
+    @Test func fallbackCutInsideAFinalSentenceWaits() {
+        var preview = PreviewText()
+        preview.update(timed([("この", 0, 0.5), ("銀行", 0.6, 1.2), ("です", 1.2, 1.5), ("。", -1, 0)]), isFinal: true)
+        #expect(preview.settle("", from: 0, to: 0.55, mayWait: true).waits)
+        #expect(preview.settle("", from: 0, to: 1.6, mayWait: true).fallback == "この銀行です。")
+    }
+
     @Test func volatileTextIsCutWhereWhisperEnds() {
         var preview = PreviewText()
         preview.update(volatile("あなたは冥王ハーデス。私に何の用です", 0, 4), isFinal: false)

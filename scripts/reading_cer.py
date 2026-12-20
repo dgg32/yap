@@ -19,6 +19,7 @@ The input is a plain-text file of passages, each with the original text and one 
 Text is normalized as in caption_cer.py (only letters and digits, NFKC), so CER and reading CER
 here mean the same as there. Unlike TV subtitles, the reference is exactly what was spoken, so
 these rates are closer to absolute. Lines without any kana, such as --translate output, are left out.
+Runs made with --reading are skipped: their reading lines would count as insertions.
 """
 
 import argparse
@@ -79,6 +80,10 @@ def main():
             print(f"{name:<14} no original text", file=sys.stderr)
             continue
         for settings, lines in passage["runs"]:
+            # A reading line has kana too, so it would be scored as words yap added
+            if re.search(r"(^|\s)--reading\b", settings):
+                print(f"{name:<14} skipped, made with --reading: {settings}", file=sys.stderr)
+                continue
             hypothesis = normalize("".join(line for line in lines if KANA.search(line)))
             operations = align(reference, hypothesis)
             counts = {kind: sum(op[0] == kind for op in operations) for kind in "SDI"}

@@ -103,7 +103,7 @@ import Testing
         activity.heard = 10
         var segmenter = UtteranceSegmenter(sampleRate: 10)
         #expect(segmenter.next(offset: 0, end: 10, finished: false, activity: activity)
-            == .silence(dropUpTo: 4, commitUpTo: 0.7, endsLine: true))
+            == .silence(dropUpTo: 4, commitUpTo: 0.4, endsLine: true))
     }
 
     /// A short utterance isn't cut at a 0.5 s pause, so a sentence isn't split into fragments.

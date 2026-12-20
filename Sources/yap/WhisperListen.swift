@@ -174,18 +174,18 @@ extension Listen {
         // terms are kept from the top of the file, so a long file loses its last terms, not its first.
         // The longest prefix of terms that fits, found by halving: a prefix with more terms never has
         // fewer tokens, and trying every length re-tokenized the whole list each time.
-        func vocabularyPrompt(_ count: Int) -> [Int] { tokens(vocabulary.prefix(count).joined(separator: "、"), limit: .max) }
-        var vocabularyTokens = vocabularyPrompt(vocabulary.count)
-        var keptTerms = vocabulary.count
-        if vocabularyTokens.count > 160 {
-            var fits = 0, tooLong = vocabulary.count
+        func prompt(fitting terms: [String]) -> (tokens: [Int], kept: Int) {
+            func prompt(_ count: Int) -> [Int] { tokens(terms.prefix(count).joined(separator: "、"), limit: .max) }
+            let whole = prompt(terms.count)
+            guard whole.count > 160 else { return (whole, terms.count) }
+            var fits = 0, tooLong = terms.count
             while tooLong - fits > 1 {
                 let middle = (fits + tooLong) / 2
-                if vocabularyPrompt(middle).count <= 160 { fits = middle } else { tooLong = middle }
+                if prompt(middle).count <= 160 { fits = middle } else { tooLong = middle }
             }
-            vocabularyTokens = vocabularyPrompt(fits)
-            keptTerms = fits
+            return (prompt(fits), fits)
         }
+        let (vocabularyTokens, keptTerms) = prompt(fitting: vocabulary)
         if keptTerms < vocabulary.count {
             control.notify(
                 "--vocabulary: using the first \(keptTerms) of \(vocabulary.count) terms; the rest don't fit in Whisper's 160-token prompt."
@@ -211,7 +211,8 @@ extension Listen {
             if let selection, let preview {
                 let heard = preview.text(from: Double(start) / sampleRate, to: Double(start + samples.count) / sampleRate)
                 let chosen = selection.terms(heardIn: heard)
-                termTokens = tokens(chosen.joined(separator: "、"), limit: 160)
+                // Whole terms, from the top of the list, as for the whole list
+                termTokens = prompt(fitting: chosen).tokens
                 VocabularySelection.debug(chosen, heard: heard)
             }
             let prompt = termTokens + (withPreviousLine ? tokens(previousLine, limit: 16) : [])

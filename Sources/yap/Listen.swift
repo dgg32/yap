@@ -505,6 +505,15 @@ final class AudioStreamDelegate: NSObject, SCStreamOutput, @unchecked Sendable {
         timer.resume()
     }
 
+    /// Stops feeding silence; nothing more comes from the timer once this returns.
+    /// Not to be called on `queue`.
+    func stopSilencePadding() {
+        queue.sync {
+            silenceTimer?.cancel()
+            silenceTimer = nil
+        }
+    }
+
     func stream(_: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .audio else { return }
         guard sampleBuffer.isValid, sampleBuffer.numSamples > 0 else { return }

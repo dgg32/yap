@@ -8,6 +8,7 @@ import Testing
     テント
     別班=べっぱん
     原=はら
+    アリ
     """))
 
     @Test func termWrittenTheSameIsChosen() {
@@ -20,6 +21,14 @@ import Testing
         #expect(selection.terms(heardIn: "丸びし商事です") == ["丸菱商事"])
         #expect(selection.terms(heardIn: "べっぱんが動いた") == ["別班"])
         #expect(selection.terms(heardIn: "てんとだ") == ["テント"])
+    }
+
+    /// V4: two kana are matched only as a word of their own written in kanji or katakana.
+    @Test func shortReadingIsNotFoundInsideOtherWords() {
+        #expect(selection.terms(heardIn: "申し訳ありませんが").isEmpty)
+        #expect(selection.terms(heardIn: "はらはらする").isEmpty)
+        #expect(selection.terms(heardIn: "ハラさんが来た") == ["原"])
+        #expect(selection.terms(heardIn: "アリさんが来た") == ["アリ"])
     }
 
     @Test func nothingHeardChoosesNothing() {

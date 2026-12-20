@@ -307,7 +307,7 @@ final class LLMTranslator {
         var reply = Reply()
         // The text the reading has to fit: the corrected line if the correction is kept
         var readingFits = true
-        if corrects, let corrected = fields["corrected"].map(Self.clean), !corrected.isEmpty, corrected != text {
+        if corrects, let corrected = fields["corrected"].map({ Self.clean($0, keepingQuotesOf: text) }), !corrected.isEmpty, corrected != text {
             if Self.soundsAlike(text, corrected, pins: vocabulary.readings) {
                 reply.corrected = corrected
                 DebugFilters.corrected(text, to: corrected, otherHearing: Self.differs(otherHearing, from: text) ? otherHearing : "")
@@ -317,9 +317,9 @@ final class LLMTranslator {
                 readingFits = false
             }
         }
-        reply.translation = fields["translation"].map(Self.clean).flatMap { $0.isEmpty ? nil : $0 }
-        if readings, readingFits, let reading = fields["reading"].map(Self.clean), !reading.isEmpty {
-            let line = reply.corrected ?? text
+        reply.translation = fields["translation"].map { Self.clean($0) }.flatMap { $0.isEmpty ? nil : $0 }
+        let line = reply.corrected ?? text
+        if readings, readingFits, let reading = fields["reading"].map({ Self.clean($0, keepingQuotesOf: line) }), !reading.isEmpty {
             reply.reading = AlignedReading.checked(reading, of: line, pins: vocabulary.readings)
             if reply.reading == nil { DebugFilters.readingRejected(line, reading) }
         }
@@ -402,14 +402,17 @@ final class LLMTranslator {
         return !pins.isEmpty && sounds(heard, pins) == sounds(corrected, pins)
     }
 
-    /// The reply without any reasoning block, surrounding whitespace or quotes the model added.
-    nonisolated static func clean(_ reply: String) -> String {
+    /// The reply without any reasoning block, surrounding whitespace or quotes the model put around
+    /// the whole of it, unless `line` was quoted the same way (a corrected 「そうか」 keeps its brackets).
+    nonisolated static func clean(_ reply: String, keepingQuotesOf line: String = "") -> String {
         var text = reply
         if let end = text.range(of: "</think>") {
             text = String(text[end.upperBound...])
         }
         text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        for (open, close) in [("\"", "\""), ("“", "”"), ("「", "」")] where text.count > 2 && text.hasPrefix(open) && text.hasSuffix(close) {
+        let quoted = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        for (open, close) in [("\"", "\""), ("“", "”"), ("「", "」")]
+        where text.count > 2 && text.hasPrefix(open) && text.hasSuffix(close) && !(quoted.hasPrefix(open) && quoted.hasSuffix(close)) {
             let inner = text.dropFirst().dropLast()
             // Only quotes around the whole reply, not a line that starts and ends with two different quotes
             if !inner.contains(open), !inner.contains(close) { text = String(inner) }

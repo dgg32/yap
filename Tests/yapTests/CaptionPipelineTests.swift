@@ -232,6 +232,18 @@ final class RecordingSink: CaptionSink {
         #expect(cues.dropFirst().first == "cue 2.5-4.5 労働者もヤクザも金がない。")
     }
 
+    /// W2: a line Whisper timed to start before the previous line ended starts where it ended.
+    @Test func cuesOfTwoLinesDontOverlap() async {
+        let sink = RecordingSink()
+        let assembler = CaptionAssembler(layout: .cues(maxLength: 40), sink: sink)
+        assembler.add("一つ目です。", start: 0, end: 2.2)
+        await assembler.commit(upTo: 2, endsLine: false)
+        assembler.add("二つ目です。", start: 2.0, end: 3.5)
+        await assembler.commit(upTo: 3.5, endsLine: false)
+        await assembler.finish()
+        #expect(sink.events.filter { $0.hasPrefix("cue") } == ["cue 0.0-2.2 一つ目です。", "cue 2.2-3.5 二つ目です。"])
+    }
+
     @Test func timelineBoundaries() {
         // "ab" heard 0–1 s, then a joining space, then "cd" heard 3–5 s
         let timeline = CueTimeline(spans: [(0..<2, 0, 1), (3..<5, 3, 5)])
