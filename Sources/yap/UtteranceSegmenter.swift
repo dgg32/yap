@@ -50,6 +50,8 @@ struct UtteranceSegmenter {
     }
 
     let sampleRate: Double
+    /// How long speech must have been quiet before it's transcribed speculatively.
+    let speculateAfter: Double
 
     /// End of the last speech that was finalized, to tell when the speaker has gone quiet.
     private(set) var lastSpeechEnd = 0
@@ -58,8 +60,9 @@ struct UtteranceSegmenter {
     /// Speech end and length of the speculative decode in hand, if any.
     private(set) var speculation: (speechEnd: Int, length: Int)?
 
-    init(sampleRate: Double) {
+    init(sampleRate: Double, speculateAfter: Double = 0.2) {
         self.sampleRate = sampleRate
+        self.speculateAfter = speculateAfter
     }
 
     private func samples(_ seconds: Double) -> Int { Int(sampleRate * seconds) }
@@ -109,7 +112,7 @@ struct UtteranceSegmenter {
         // The speaker may have stopped: transcribe now, while the pause is confirmed, and use the
         // result if it is. If speech resumes instead, the result is thrown away.
         if !finished, let silence = activity.trailingSilence(in: offset..<end),
-           end - silence >= samples(0.2), speculation?.speechEnd != silence {
+           end - silence >= samples(speculateAfter), speculation?.speechEnd != silence {
             let length = min(end - offset, silence - offset + padding)
             let discards = speculation != nil
             speculation = (silence, length)

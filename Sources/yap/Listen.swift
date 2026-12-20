@@ -118,6 +118,14 @@ struct Listen: AsyncParsableCommand {
         help: "With --input, how many times faster than real time to play the file."
     ) var inputSpeed: Double = 1
 
+    @Flag(
+        help: ArgumentHelp(
+            "With --input and --engine whisper, run on the recording's own time instead of the clock, as fast as decoding allows.",
+            discussion: "For comparing changes: the captions don't depend on how busy the Mac is, so two runs of the same build agree. Each Whisper decode counts as YAP_REPLAY_DECODE_COST seconds of audio (default 0.8, about a real decode). Apple's transcriber hears the whole recording first, so a line Whisper loses is filled in from Apple's final text, which live captioning doesn't always have yet. Latency can't be measured this way.",
+            visibility: .hidden
+        )
+    ) var replay: Bool = false
+
     @Option(
         help: ArgumentHelp(
             "How to capture system audio: tap (Core Audio, audio only) or screen (ScreenCaptureKit).",
@@ -159,6 +167,9 @@ struct Listen: AsyncParsableCommand {
             if !unsupported.isEmpty {
                 throw ValidationError("\(unsupported.joined(separator: ", ")) only work\(unsupported.count == 1 ? "s" : "") with --engine apple.")
             }
+        }
+        if replay, input == nil || engine != .whisper {
+            throw ValidationError("--replay requires --input and --engine whisper.")
         }
         if inputSpeed <= 0 {
             throw ValidationError("--input-speed must be greater than 0.")

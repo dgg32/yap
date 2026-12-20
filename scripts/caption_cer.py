@@ -12,9 +12,15 @@ fall inside the cut, and compares the two texts character by character.
         --clip clip1.wav 06:23 08:41 --clip clip2.wav 10:45 12:13 \\
         --config whisper="--engine whisper" --config apple="" --repeat 2
 
+Clips from several videos go in a list, one per line (WAV START END REFERENCE.srt), given with --clips.
+Add --replay to a Whisper configuration to run on the recording's own time: the same captions on
+every run (apart from Whisper's rare temperature fallbacks), several times faster than real time, but
+no latency.
+
 Both texts are normalized first: speaker names and sound descriptions in （…） are removed, ＜…＞
 keeps its words, cues marked （外国語） are skipped, consecutive duplicate cues are counted once,
-and only letters and digits are compared. Broadcast captions shorten speech, so even perfect
+numbers are written in Arabic digits (9千万ドル and 9000万ドル are both 90000000ドル), and only letters
+and digits are compared. Broadcast captions shorten speech, so even perfect
 recognition doesn't reach 0%: compare configurations with each other rather than with zero.
 
 Two rates are reported. CER compares the text as written, so a correct word spelled in kana on one
@@ -62,9 +68,48 @@ def read_srt(path):
     return cues
 
 
+_DIGITS = {**{str(d): d for d in range(10)}, "〇": 0, "零": 0, "一": 1, "二": 2, "三": 3, "四": 4,
+           "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+_UNITS = {"十": 10, "百": 100, "千": 1000}
+_LARGE_UNITS = {"万": 10**4, "億": 10**8, "兆": 10**12}
+_NUMBER = re.compile(f"[{''.join(_DIGITS)}{''.join(_UNITS)}{''.join(_LARGE_UNITS)}]+")
+
+
+def number_value(run):
+    """The value of a number written in digits, kanji or a mix: 9千万, 9000万 and 九千万 are all 90000000."""
+    total = section = 0
+    current = None
+    for c in run:
+        if c in _DIGITS:
+            current = (current or 0) * 10 + _DIGITS[c]
+        elif c in _UNITS:
+            section += (1 if current is None else current) * _UNITS[c]
+            current = None
+        else:
+            section += current or 0
+            total += (section or 1) * _LARGE_UNITS[c]
+            section, current = 0, None
+    return total + section + (current or 0)
+
+
+def normalize_numbers(text):
+    """Numbers in Arabic digits, so 1千万ドル and 1000万ドル match. A run of plain digits is left as it is,
+    so 2024 stays 2024 rather than being read as a value. Words with numerals (一緒, 一人) turn into the
+    same digits on both sides, so they still match each other."""
+    def replace(match):
+        run = match.group(0)
+        if run.isdigit() and run.isascii():
+            return run
+        if all(c in _LARGE_UNITS for c in run):
+            return run
+        return str(number_value(run))
+    return _NUMBER.sub(replace, text)
+
+
 def normalize(text):
     text = unicodedata.normalize("NFKC", text)
     text = re.sub(r"\([^)]*\)", "", text)
+    text = normalize_numbers(text)
     return "".join(c for c in text.lower() if unicodedata.category(c)[0] in "LN")
 
 
@@ -147,9 +192,12 @@ def score(reference, hypothesis, report_path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--reference", required=True, help="reference SRT for the whole video")
-    parser.add_argument("--clip", nargs=3, action="append", required=True, metavar=("WAV", "START", "END"),
+    parser.add_argument("--reference", help="reference SRT for the whole video, for --clip")
+    parser.add_argument("--clip", nargs=3, action="append", default=[], metavar=("WAV", "START", "END"),
                         help="a clip and where it was cut from in the video (repeatable)")
+    parser.add_argument("--clips", metavar="FILE",
+                        help="a list of clips from several videos, one per line: WAV START END REFERENCE.srt "
+                             "(relative paths are from the list's folder; # starts a comment)")
     parser.add_argument("--config", action="append", metavar="NAME=ARGS",
                         help='a named set of yap listen options (repeatable), e.g. whisper="--engine whisper"; '
                              "default: apple and whisper")
@@ -170,14 +218,31 @@ def main():
             if any(o == option or o.startswith(option + "=") for o in options):
                 sys.exit(f"--config {name}: {option} adds lines to the captions that would count as errors; leave it out.")
         configs.append((name, options))
-    cues = read_srt(args.reference)
-    out = Path(args.out) if args.out else Path(args.reference).parent / "results"
+    if args.clip and not args.reference:
+        sys.exit("--clip needs --reference.")
+    clips = [(wav, start, end, args.reference) for wav, start, end in args.clip]
+    if args.clips:
+        folder = Path(args.clips).parent
+        for line in Path(args.clips).read_text(encoding="utf-8").splitlines():
+            fields = shlex.split(line, comments=True)
+            if not fields:
+                continue
+            if len(fields) != 4:
+                sys.exit(f"{args.clips}: expected WAV START END REFERENCE, got: {line}")
+            wav, start, end, srt = fields
+            clips.append((str(folder / wav), start, end, str(folder / srt)))
+    if not clips:
+        sys.exit("No clips: give --clip or --clips.")
+    out = Path(args.out) if args.out else Path(clips[0][3]).parent / "results"
     out.mkdir(parents=True, exist_ok=True)
 
     rows = []
-    for wav, start, end in args.clip:
+    references = {}
+    for wav, start, end, srt in clips:
         clip = Path(wav).stem
-        reference = reference_text(cues, parse_time(start), parse_time(end))
+        if srt not in references:
+            references[srt] = read_srt(srt)
+        reference = reference_text(references[srt], parse_time(start), parse_time(end))
         if not reference:
             sys.exit(f"No reference cues between {start} and {end}.")
         for name, options in configs:

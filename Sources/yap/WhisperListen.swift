@@ -38,15 +38,24 @@ extension Listen {
         // Start capturing first, so speech during the (possibly long) model load is buffered, not lost
         let audio = PendingAudio()
         let previewInput = PreviewInput()
-        let source = try await makeAudioSource(input: input, speed: inputSpeed, capture: capture, format: targetFormat, notify: control.notify) { buffer in
-            audio.append(buffer)
-            previewInput.feed(buffer)
+        // With --replay, the loop below reads the file itself, on the recording's time (see `Replay`)
+        var replayFeed: Replay?
+        let source: LiveAudioSource
+        if replay, let input {
+            let file = try await FileAudioSource(path: input, format: targetFormat, speed: 1) { _ in }
+            replayFeed = Replay(source: file, audio: audio, sampleRate: sampleRate, environment: control.environment)
+            source = file
+        } else {
+            source = try await makeAudioSource(input: input, speed: inputSpeed, capture: capture, format: targetFormat, notify: control.notify) { buffer in
+                audio.append(buffer)
+                previewInput.feed(buffer)
+            }
         }
         let shutdown = once {
             await source.stop()
             audio.finish()
         }
-        try await source.start(onEnd: shutdown)
+        if replayFeed == nil { try await source.start(onEnd: shutdown) }
         control.started(shutdown)
         let timing = DebugTiming.isEnabled ? DebugTiming(sampleRate: sampleRate, speed: input == nil ? 1 : inputSpeed) : nil
 
@@ -72,6 +81,7 @@ extension Listen {
 
         // Apple's transcriber is small and quick to start, so it comes before the Whisper model
         var preview: ApplePreview?
+        var previewFlushed = false
         // Stop capturing however this ends, a thrown error included (nothing on a normal end, which has stopped already)
         defer {
             preview?.stop()
@@ -86,9 +96,17 @@ extension Listen {
                 ) {
                     Task { @MainActor in output.render() }
                 }
-                // Catch it up on the audio captured so far, then feed it live, keeping both timelines aligned
-                source.queue.sync {
-                    previewInput.attach(started, replaying: audio.snapshot().samples, format: targetFormat)
+                if replay, let input {
+                    // Apple hears the whole recording first, so what it supplies doesn't depend on timing
+                    let file = try await FileAudioSource(path: input, format: targetFormat, speed: 1) { _ in }
+                    while let buffer = file.read(count: 16000) { started.feed(buffer) }
+                    await started.flush()
+                    previewFlushed = true
+                } else {
+                    // Catch it up on the audio captured so far, then feed it live, keeping both timelines aligned
+                    source.queue.sync {
+                        previewInput.attach(started, replaying: audio.snapshot().samples, format: targetFormat)
+                    }
                 }
                 preview = started
             } catch {
@@ -181,14 +199,28 @@ extension Listen {
         /// line, so the filter log leaves out tentative and discarded speculative decodes.
         var decodeNotes: [String] = []
 
-        func transcribe(_ samples: [Float], withPreviousLine: Bool = true) async throws -> [TranscriptionSegment] {
+        // With Apple's transcriber running, each decode is prompted only with the terms it heard in that
+        // audio (see `VocabularySelection`); YAP_VOCABULARY_PROMPT=all prompts with the whole list
+        let selection = preview != nil && !vocabulary.isEmpty && control.environment["YAP_VOCABULARY_PROMPT"] != "all"
+            ? VocabularySelection(terms) : nil
+        /// `samples` start at absolute sample position `start`.
+        func transcribe(_ samples: [Float], from start: Int, withPreviousLine: Bool = true) async throws -> [TranscriptionSegment] {
             decodeNotes = []
             // Only the end of the previous line matters as context, and each prompt token costs decode time
-            let prompt = vocabularyTokens + (withPreviousLine ? tokens(previousLine, limit: 16) : [])
+            var termTokens = vocabularyTokens
+            if let selection, let preview {
+                let heard = preview.text(from: Double(start) / sampleRate, to: Double(start + samples.count) / sampleRate)
+                let chosen = selection.terms(heardIn: heard)
+                termTokens = tokens(chosen.joined(separator: "、"), limit: 160)
+                VocabularySelection.debug(chosen, heard: heard)
+            }
+            let prompt = termTokens + (withPreviousLine ? tokens(previousLine, limit: 16) : [])
             options.promptTokens = prompt.isEmpty ? nil : prompt
             timing?.decodeBegan()
             let results = try await whisper.transcribe(audioArray: samples, decodeOptions: options)
             timing?.decodeEnded(temperatures: results.flatMap(\.segments).map(\.temperature))
+            // Audio that would have arrived while decoding
+            replayFeed?.advanceByDecode()
             if results.flatMap(\.segments).isEmpty {
                 decodeNotes.append(String(format: "Whisper heard no words in %.1f s of speech", Double(samples.count) / sampleRate))
             }
@@ -249,7 +281,7 @@ extension Listen {
                 let from = max(0, Int(Double(segment.start) * sampleRate) - margin)
                 let to = min(length, Int(Double(segment.end) * sampleRate) + margin)
                 let notes = decodeNotes
-                let again = from < to ? try await transcribe(Array(audio[from..<to]), withPreviousLine: false) : []
+                let again = from < to ? try await transcribe(Array(audio[from..<to]), from: offset + from, withPreviousLine: false) : []
                 decodeNotes = notes
                 let heardAgain = again.map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }.joined()
                 guard WhisperFilter.isNearDuplicate(heardAgain, recent) else {
@@ -272,13 +304,17 @@ extension Listen {
             segments.map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }.joined()
         }
         var analyzedUpTo = 0
-        var previewFlushed = false
-        var segmenter = UtteranceSegmenter(sampleRate: sampleRate)
+        var segmenter = UtteranceSegmenter(
+            sampleRate: sampleRate,
+            // For experiments: YAP_SPECULATE_AFTER=0.1 transcribes after 0.1 s of quiet instead of 0.2 s
+            speculateAfter: control.environment["YAP_SPECULATE_AFTER"].flatMap(Double.init) ?? 0.2
+        )
         /// The speculative decode `segmenter` holds the position of: final lines for that audio if its
         /// pause is confirmed, and the filter notes to report with them.
         var speculative: (segments: [TranscriptionSegment], notes: [String])?
 
         capture: while true {
+            replayFeed?.advance(by: 0)
             let (samples, offset, finished) = audio.snapshot()
             if finished, !previewFlushed {
                 // Apple's transcriber holds back its text for the last words until its input ends;
@@ -294,7 +330,11 @@ extension Listen {
 
             switch segmenter.next(offset: offset, end: end, finished: finished, activity: activity) {
             case .wait:
-                try await Task.sleep(for: .milliseconds(100))
+                if replayFeed != nil {
+                    replayFeed?.advance(by: 0.1)
+                } else {
+                    try await Task.sleep(for: .milliseconds(100))
+                }
 
             case let .silence(dropUpTo, commitUpTo, endsLine):
                 // Nothing worth transcribing; keep a short tail in case speech is starting
@@ -314,7 +354,7 @@ extension Listen {
                     timing?.speculationUsed()
                 } else {
                     if discardsSpeculation { timing?.speculationWasted() }
-                    segments = try await transcribe(utterance)
+                    segments = try await transcribe(utterance, from: offset)
                     DebugFilters.report(decodeNotes)
                 }
                 speculative = nil
@@ -330,7 +370,7 @@ extension Listen {
 
             case let .speculate(length, _, discardsSpeculation):
                 if discardsSpeculation { timing?.speculationWasted() }
-                let segments = try await transcribe(Array(samples[..<length]))
+                let segments = try await transcribe(Array(samples[..<length]), from: offset)
                 speculative = (segments, decodeNotes)
                 if showsWhisperTentative {
                     output.whisperTentative = tentativeText(segments)
@@ -340,7 +380,7 @@ extension Listen {
             case .continuing:
                 if showsWhisperTentative, ContinuousClock.now - lastTentativeDecode >= .seconds(1) {
                     let notes = decodeNotes
-                    output.whisperTentative = tentativeText(try await transcribe(samples))
+                    output.whisperTentative = tentativeText(try await transcribe(samples, from: offset))
                     decodeNotes = notes
                     lastTentativeDecode = .now
                     output.render()
@@ -351,6 +391,45 @@ extension Listen {
         preview?.stop()
         await output.finish()
         timing?.summary()
+    }
+}
+
+// MARK: - Replay
+
+/// `--replay`: moves `audio` along the recording's own time instead of the clock. The loop advances
+/// it by 0.1 s where it would sleep that long, and each decode by `decodeCost`, so what the loop sees
+/// at each step, and so the captions, depend only on the recording.
+struct Replay {
+    let source: FileAudioSource
+    let audio: PendingAudio
+    let sampleRate: Double
+    /// Seconds of audio a decode counts as.
+    let decodeCost: Double
+    private var time = 0.0
+    private var position = 0
+
+    init(source: FileAudioSource, audio: PendingAudio, sampleRate: Double, environment: [String: String]) {
+        self.source = source
+        self.audio = audio
+        self.sampleRate = sampleRate
+        decodeCost = environment["YAP_REPLAY_DECODE_COST"].flatMap(Double.init) ?? 0.8
+    }
+
+    /// Moves time on by what a decode counts as.
+    mutating func advanceByDecode() { advance(by: decodeCost) }
+
+    /// Moves time on by `seconds` and appends the audio up to it, finishing `audio` at the end of the file.
+    mutating func advance(by seconds: Double) {
+        time += seconds
+        let due = Int(time * sampleRate)
+        while position < due {
+            guard let buffer = source.read(count: min(1600, due - position)) else {
+                audio.finish()
+                return
+            }
+            audio.append(buffer)
+            position += Int(buffer.frameLength)
+        }
     }
 }
 
@@ -495,6 +574,12 @@ final class ApplePreview: @unchecked Sendable {
     func text(after time: Double) -> String {
         let text = lock.withLock { self.text }
         return text.text(after: time)
+    }
+
+    /// Recognized text for audio between `start` and `end` seconds, so far.
+    func text(from start: Double, to end: Double) -> String {
+        let text = lock.withLock { self.text }
+        return text.text(from: start, to: end)
     }
 
     /// See `PreviewText.settle`.

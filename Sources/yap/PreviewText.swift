@@ -32,6 +32,18 @@ struct PreviewText {
         }
     }
 
+    /// Recognized text for audio between `start` and `end` seconds, as far as Apple has heard it: words of
+    /// final results by their own times, and the volatile result whole if its time range overlaps.
+    func text(from start: Double, to end: Double) -> String {
+        var text = finals.map { Self.words(in: $0, from: start, to: end) }.joined()
+        let ranges = volatile.runs.compactMap(\.audioTimeRange)
+        if let first = ranges.first, let last = ranges.last,
+           first.start.seconds < end, last.end.seconds > start {
+            text += String(volatile.characters).dropFirst(volatileConsumed)
+        }
+        return text
+    }
+
     /// Recognized text for audio after `time` seconds.
     func text(after time: Double) -> String {
         let text = finals.map { Self.words(in: $0, after: time) }.joined()
@@ -187,6 +199,16 @@ struct PreviewText {
 
     private static func isPunctuation(_ character: Character) -> Bool {
         character.isPunctuation || character.isWhitespace || character.isSymbol
+    }
+
+    private static func words(in text: AttributedString, from start: Double, to end: Double) -> String {
+        var result = ""
+        for run in text.runs {
+            guard let range = run.audioTimeRange else { continue }
+            let middle = (range.start.seconds + range.end.seconds) / 2
+            if middle > start, middle < end { result += String(text[run.range].characters) }
+        }
+        return result
     }
 
     private static func words(in text: AttributedString, after time: Double) -> String {

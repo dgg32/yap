@@ -18,7 +18,9 @@ preview text and `yap web` — for errors and costs, and fixed H1, H4 and H6; H2
 turned out not to be bugs. Round 14 (2026-12-20) moved the Whisper loop's timing rules into
 `UtteranceSegmenter`, tested on scripted speech decisions (the same CER on two VIVANT clips, 20.75 %
 vs 20.9 % over two runs each, within run-to-run noise), refused the Apple-only options with Whisper,
-and fixed R11. This
+and fixed R11. Round 15 (the same day) added `--replay` and a ten-clip VIVANT set
+(`Tests/video/vivant/clips.txt`), prompted Whisper with only the vocabulary terms Apple heard (V2), and
+measured two ideas that were rejected (below). This
 file lists what is **still open**, then a one-line record of what was fixed, then what was checked
 and is *not* a bug. The full write-ups of fixed findings, with their measurements, are in git
 history (`git log -p BUG.md`).
@@ -74,6 +76,7 @@ from a language other than the one being recognised. Fine until someone asks for
 
 | ID | Round | Was | Fix |
 |---|---|---|---|
+| V2 | 15 | The whole vocabulary list went into every prompt, and each prompt token is a decoder step on every decode (round 8: the largest latency cost left) | Each decode is prompted with the terms Apple's transcriber heard in its audio, by spelling or by reading (`VocabularySelection`); the whole list without the preview. On ten VIVANT clips with a 30-term list: replay CER 15.3 % without a list, 15.3 % whole list, 15.6 % heard terms (14.7 / 14.5 / 14.4 % without ep07, whose difference is all in a Mongolian scene); names right 30 / 33 / 37 of 58. Median line delay in real time on ep02: 1.31 s without a list, 2.89 s whole list, 1.23 s heard terms. In replay Apple has final text for the whole recording; live it picks from text still being heard, so it may find a few fewer names. `YAP_VOCABULARY_PROMPT=all` brings back the whole list. |
 | R11 | 14 | `listen --input` decoded the whole recording into one array before playing it (≈96 MB for 25 minutes). Found along the way: the read-through check that `transcribe` and now `listen --input` use to catch undecodable packets (R14) kept every decoded chunk until it finished, because nothing drains autoreleased memory on that thread: ≈300 MB for 25 minutes of AAC, roughly 3 GB for the 4-hour recording of R14 | `FileAudioSource` decodes about a second ahead as it plays, and gets the file from `TranscriptionAudioFile.prepare`, so a file AVFoundation can't fully decode goes through ffmpeg to a temporary 16 kHz WAV on disk, as in `transcribe`. Each read is in its own autorelease pool. Measured with `footprint` while playing a 25-minute AAC clip at 10×: 346 MB at 10 s and 101 MB at 80 s before, a steady 9–10 MB after. Cue times on 40 s m4a and MKV clips are unchanged. Without ffmpeg, a format AVFoundation can't open (MKV) now says to install it, instead of failing in the exporter. |
 | H1 | 13 | A translation with fewer words than cues was repeated on them: "Go now" over three cues read "Go", "Go", "now" | `shareOut` gives each word to one cue, in order from the first; the cues after the last word have no translation ("Go", "now", —). |
 | H4 | 13 | The vocabulary prompt was fitted to 160 tokens by trying every shorter list, re-tokenizing each (quadratic in the list) | The list is tokenized whole once, and only if it's too long, the longest prefix that fits is found by halving (8 tokenizations for 200 terms). The same terms are kept: 14 of a 200-term test list, before and after. |
@@ -216,6 +219,19 @@ Recorded so they aren't re-investigated.
     drop garbage (avgLogprob −3 to −19), and the Apple fallback recovers the lines Whisper returns
     empty. Whisper leaves the interjections out of lines it otherwise transcribes.
   * The `--topic` prototype (branch `topic-prompt`) rose to 8.1 % CER for 40 more prompt tokens.
+* **Round 15, measured and rejected** (ten VIVANT clips, `Tests/video/vivant/`):
+  * *Speculating after 0.1 s of quiet instead of 0.2 s:* the median line delay on ep02 rose from
+    1.31 s to 1.87 s. Gaps inside sentences set it off: 51 of 62 speculative decodes were thrown
+    away, and they kept Whisper busy when the real pause came. `YAP_SPECULATE_AFTER` stays for
+    experiments.
+  * *The full large-v3 model (`openai_whisper-large-v3`, 32-layer decoder):* replay CER 14.3 %
+    against 15.3 % for the turbo default (reading CER 10.5 % vs 11.7 %), but about 4.9 s per decode,
+    so live it fell behind: a median 16.3 s after speech ended. Only worth it for recordings.
+  * *Splitting long speech at Apple's sentence ends (L2):* not tried. Only 4 of about 210 lines on
+    six clips ended at a split rather than a pause.
+  * *Scoring:* `caption_cer.py` now writes numbers in Arabic digits on both sides (9千万ドル and
+    9000万ドル match), which took about 3 points of CER off a clip with sums of money. Compare
+    results from before this with each other, not with later ones.
 * **Latency round, measured and rejected** (four drama clips, CER against the broadcast subtitles):
   * *Text decoder on the GPU (old L6):* decode times are the same as on the Neural Engine
     (median 0.74–0.84 s either way). It stays on the Neural Engine.

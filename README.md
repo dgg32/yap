@@ -245,7 +245,7 @@ A vocabulary file lists names and terms to expect, one per line. Blank lines and
 十二宮
 ```
 
-With `--engine whisper`, the list is passed to the model as a prompt, which steers it toward these spellings. This fixes most misheard character names and invented terms. The list costs time on every line, because Whisper reads each prompt token as an extra decoding step: measured on four drama clips, final lines appeared a median 1.05 s after speech ended without a list, 1.8 s with `seiya.txt` (62 tokens) and 2.4 s with a 160-token list. Keep it to the terms that actually come out wrong, most important first: only the first 160 tokens' worth of whole terms is used, and yap says so when terms are left out. [`seiya.txt`](seiya.txt) is an example.
+With `--engine whisper`, the terms are passed to the model as a prompt, which steers it toward these spellings. This fixes most misheard character names and invented terms. Apple's engine gets the whole list too, and each Whisper decode is prompted only with the terms Apple heard in that stretch of audio, spelled the same or sounding the same (のぎ for 乃木). That matters because Whisper reads each prompt token as an extra decoding step: prompted with a whole 30-term list, final lines appeared a median 2.9 s after speech ended, against 1.2 s with only the terms heard, the same as without a list, and the terms heard got more names right (37 of 58, against 33 with the whole list and 30 without; ten VIVANT clips). With `--no-preview` there's no Apple text to choose from, so the whole list is used; only the first 160 tokens' worth of whole terms fits, and yap says so when terms are left out. `YAP_DEBUG_VOCABULARY=1` logs the terms chosen for each decode. [`seiya.txt`](seiya.txt) is an example.
 
 A term can carry its reading after `=`, for names the dictionary reads wrong:
 
@@ -307,6 +307,8 @@ With `--engine whisper`, `--reading` shows each final line again in hiragana, fo
 `--input <file>` plays an audio or video file through the same live pipeline in place of system audio, so you can compare settings (engine, model, vocabulary) on the same clip. No recording permission is needed. It plays in real time, so the captions come out as they would live; `--input-speed 2` plays twice as fast, which leaves Whisper less time per line and can change where lines are split. Formats AVFoundation can't read, such as MKV, are decoded with [ffmpeg](https://ffmpeg.org) (`brew install ffmpeg`).
 
 Results can still vary a little between runs, as they do live: Apple's live text and where lines are cut depend on timing.
+
+To compare accuracy, add `--replay` (with `--engine whisper`): the recording then runs on its own time instead of the clock, several times faster than real time, and two runs of the same build give the same captions (apart from Whisper's rare temperature fallbacks, which sample at random). Each decode counts as 0.8 s of audio (`YAP_REPLAY_DECODE_COST`), and Apple's engine hears the whole recording first, so its final text fills in lines Whisper loses. Replay says nothing about latency; measure that in real time with `YAP_DEBUG_TIMING=1`. [`scripts/caption_cer.py`](scripts/caption_cer.py) scores captions against reference subtitles, for one video (`--reference` and `--clip`) or a list of clips from several (`--clips`).
 
 ```bash
 # Compare a vocabulary file against none on the same episode

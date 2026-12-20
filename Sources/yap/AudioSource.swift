@@ -168,6 +168,12 @@ final class FileAudioSource: LiveAudioSource, @unchecked Sendable {
         }
     }
 
+    /// For `--replay`, which pulls the audio itself instead of playing it with `start`: the next `count`
+    /// samples, or nil at the end of the file. Use it on `queue`, or before and instead of `start`.
+    func read(count: Int) -> AVAudioPCMBuffer? {
+        nextBuffer(count: count)
+    }
+
     /// The next `count` samples (fewer at the end of the file) in `format`, or nil once all are delivered.
     private func nextBuffer(count: Int) -> AVAudioPCMBuffer? {
         while pending.count - pendingStart < count, !endOfFile {
