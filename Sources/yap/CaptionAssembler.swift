@@ -111,7 +111,7 @@ final class CaptionAssembler {
         for (index, line) in lines.enumerated() {
             let isLast = index == lines.count - 1
             await write(line.text, start: line.start, end: line.end, endsLine: endsLine && isLast, noteDeadline: noteDeadline,
-                        appleHeard: appleHeard, isLastOfCommit: isLast)
+                        appleHeard: appleHeard, isLastOfCommit: isLast, upcoming: lines[(index + 1)...].map(\.text))
         }
         if endsLine, lines.isEmpty, line.openWidth > 0 {
             await waitForNote(until: noteDeadline)
@@ -211,11 +211,24 @@ final class CaptionAssembler {
 
     func render() {
         guard case .lines = layout, sink.wantsLiveText else { return }
-        let text = preview?.text(after: committedTime) ?? whisperTentative
+        let text = tentativeText()
         if text.isEmpty {
             if let event = line.clearTentative() { sink.handle(event) }
         } else {
             sink.handle(line.showTentative(text))
+        }
+    }
+
+    /// The words after the final text: the Whisper lines of a commit not written yet (`upcoming`), then
+    /// what is still being heard. Settling a commit hides its audio from the preview before its lines are
+    /// written one by one, so the lines still to come are shown here; otherwise they would vanish until
+    /// written, and the preview words they replaced would show next to the final text meanwhile.
+    private func tentativeText(upcoming: [String] = []) -> String {
+        (upcoming + [preview?.text(after: committedTime) ?? whisperTentative]).reduce("") { text, piece in
+            if let last = text.last, let first = piece.first, LineBuilder.needsSpace(between: last, and: first) {
+                return text + " " + piece
+            }
+            return text + piece
         }
     }
 
@@ -238,13 +251,14 @@ final class CaptionAssembler {
     /// correct, translate and read the same unit.
     private func write(
         _ text: String, start: Double, end: Double, endsLine: Bool, noteDeadline: ContinuousClock.Instant,
-        appleHeard: String, isLastOfCommit: Bool
+        appleHeard: String, isLastOfCommit: Bool, upcoming: [String] = []
     ) async {
         let endsSentence = text.last.map { "。！？!?…".contains($0) } ?? false
         // 80 columns, not characters: a Japanese character takes two
         let endsLine = endsLine || endsSentence || line.openWidth + displayWidth(of: text) > 80
         if endsLine { await waitForNote(until: noteDeadline) }
-        let event = line.appendFinal(text, endsLine: endsLine)
+        let showsLive = if case .lines = layout { sink.wantsLiveText } else { false }
+        let event = line.appendFinal(text, endsLine: endsLine, tentative: showsLive ? tentativeText(upcoming: upcoming) : "")
         // The Whisper line is the end of the text line so far (after a space, if one was put before it)
         let lineLength: Int = switch event {
         case let .live(final, _): final.count
@@ -255,6 +269,10 @@ final class CaptionAssembler {
         if case .line = event {
             // Ending partway through the commit: the rest of its Apple text belongs to the next line too
             lineEnded(event, appleHeard: takeAppleSinceLineEnd(keeping: isLastOfCommit ? "" : appleHeard))
+            // Keep showing the words after the line rather than clearing them until the commit is written
+            if showsLive, case let tentative = tentativeText(upcoming: upcoming), !tentative.isEmpty {
+                sink.handle(line.showTentative(tentative))
+            }
         } else if case .lines = layout {
             sink.handle(event)
         }

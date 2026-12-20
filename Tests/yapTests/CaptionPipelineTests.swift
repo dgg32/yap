@@ -158,6 +158,42 @@ final class RecordingSink: CaptionSink {
     }
 }
 
+/// Live text shows each word once while a commit is written: never both final and still tentative,
+/// and never gone in between.
+@MainActor
+@Suite struct LiveTextTests {
+    @Test func committedWordsLeaveTheTentativeTextAtOnce() async {
+        let sink = RecordingSink()
+        let assembler = CaptionAssembler(layout: .lines, sink: sink)
+        // Words in progress, then Whisper finishes them as two lines in one commit
+        assembler.whisperTentative = "大きな金庫がその中に大金が入ってる"
+        assembler.render()
+        assembler.whisperTentative = ""
+        assembler.add("大きな金庫が", start: 0, end: 1)
+        assembler.add("その中に大金が入ってる", start: 1, end: 2)
+        await assembler.commit(upTo: 2, endsLine: false)
+        #expect(sink.events == [
+            "live |大きな金庫がその中に大金が入ってる",
+            "live 大きな金庫が|その中に大金が入ってる",
+            "live 大きな金庫がその中に大金が入ってる|",
+        ])
+    }
+
+    @Test func wordsAfterAnEndedLineStayWhileTheCommitIsWritten() async {
+        let sink = RecordingSink()
+        let assembler = CaptionAssembler(layout: .lines, sink: sink)
+        assembler.add("入ってる。", start: 0, end: 1)
+        assembler.add("いつだって", start: 1, end: 2)
+        await assembler.commit(upTo: 2, endsLine: false)
+        #expect(sink.events == [
+            "line 1 入ってる。",
+            "notesDone 1",
+            "live |いつだって",
+            "live いつだって|",
+        ])
+    }
+}
+
 /// Text and subtitle output build, translate and read the same lines (A5/R10).
 @MainActor
 @Suite struct SameUnitTests {

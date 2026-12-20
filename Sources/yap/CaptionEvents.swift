@@ -348,12 +348,14 @@ struct LineBuilder {
             && (first.isLetter || first.isNumber)
     }
 
-    /// Adds final text to the current line, ending the line if `endsLine` (`.line`), else `.live`.
-    mutating func appendFinal(_ text: String, endsLine: Bool) -> CaptionEvent {
+    /// Adds final text to the current line, ending the line if `endsLine` (`.line`), else `.live` with
+    /// `tentative` after it. The tentative text shown before can't stay: it had the words now final.
+    mutating func appendFinal(_ text: String, endsLine: Bool, tentative: String = "") -> CaptionEvent {
         if let last = open.last, let first = text.first, Self.needsSpace(between: last, and: first) {
             open += " "
         }
         open += text
+        self.tentative = tentative
         guard endsLine else { return .live(final: open, tentative: tentative) }
         return end()
     }
