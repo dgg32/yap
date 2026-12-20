@@ -23,7 +23,7 @@ func makeAudioSource(
     onBuffer: @escaping @Sendable (AVAudioPCMBuffer) -> Void
 ) async throws -> LiveAudioSource {
     if let input {
-        try FileAudioSource(path: input, format: format, speed: speed, onBuffer: onBuffer)
+        try await FileAudioSource(path: input, format: format, speed: speed, onBuffer: onBuffer)
     } else {
         switch capture {
         case .tap: try ProcessTapAudioSource(format: format, notify: notify, onBuffer: onBuffer)
@@ -76,21 +76,30 @@ final class SystemAudioSource: LiveAudioSource, @unchecked Sendable {
 // MARK: - FileAudioSource
 
 /// An audio or video file played into the live pipeline in real time (or faster), so changes can be
-/// tried on the same recording again and again. Files AVFoundation can't read, like MKV, are decoded
-/// with ffmpeg.
+/// tried on the same recording again and again.
+///
+/// The file is decoded as it plays, about a second ahead, rather than all at once, so a long recording
+/// isn't held in memory (BUG.md R11). A file AVFoundation can't decode all the way through, or can't
+/// open at all (MKV), is first converted with ffmpeg to a temporary 16 kHz WAV, as `yap transcribe` does.
 final class FileAudioSource: LiveAudioSource, @unchecked Sendable {
-    let queue = DispatchQueue(label: "yap.listen.file")
+    let queue = DispatchQueue(label: "yap.listen.file", autoreleaseFrequency: .workItem)
     private let format: AVAudioFormat
     private let speed: Double
     private let onBuffer: @Sendable (AVAudioPCMBuffer) -> Void
-    /// The whole recording, mono at the target sample rate.
-    private let samples: [Float]
-    private var position = 0
-    private var timer: DispatchSourceTimer?
+    private let file: TranscriptionAudioFile
+    /// Mono Float32 at the target sample rate: what's decoded, before conversion to `format`.
     private let floatFormat: AVAudioFormat
+    private let decoder: AVAudioConverter
+    private let fileBuffer: AVAudioPCMBuffer
+    private let decodedBuffer: AVAudioPCMBuffer
     private let converter: AVAudioConverter?
+    /// Decoded samples not delivered yet, from `pendingStart`.
+    private var pending: [Float] = []
+    private var pendingStart = 0
+    private var endOfFile = false
+    private var timer: DispatchSourceTimer?
 
-    init(path: String, format: AVAudioFormat, speed: Double, onBuffer: @escaping @Sendable (AVAudioPCMBuffer) -> Void) throws {
+    init(path: String, format: AVAudioFormat, speed: Double, onBuffer: @escaping @Sendable (AVAudioPCMBuffer) -> Void) async throws {
         guard FileManager.default.fileExists(atPath: path) else {
             throw ListenError.unreadableInput(path, reason: "No such file.")
         }
@@ -102,33 +111,49 @@ final class FileAudioSource: LiveAudioSource, @unchecked Sendable {
         ) else {
             throw ListenError.noCompatibleAudioFormat
         }
+        let file = try await TranscriptionAudioFile.prepare(URL(filePath: path))
+        let source = file.audioFile.processingFormat
+        guard let decoder = AVAudioConverter(from: source, to: floatFormat),
+              let fileBuffer = AVAudioPCMBuffer(pcmFormat: source, frameCapacity: 16384),
+              let decodedBuffer = AVAudioPCMBuffer(pcmFormat: floatFormat, frameCapacity: AVAudioFrameCount(format.sampleRate)) else {
+            file.removeTemporaryFile()
+            throw ListenError.noCompatibleAudioFormat
+        }
+        decoder.downmix = true
         self.format = format
         self.speed = speed
         self.onBuffer = onBuffer
+        self.file = file
         self.floatFormat = floatFormat
+        self.decoder = decoder
+        self.fileBuffer = fileBuffer
+        self.decodedBuffer = decodedBuffer
         converter = floatFormat == format ? nil : AVAudioConverter(from: floatFormat, to: format)
-        let url = URL(filePath: path)
-        samples = try (try? Self.decodeWithAVFoundation(url, to: floatFormat)) ?? Self.decodeWithFFmpeg(url, sampleRate: format.sampleRate)
+    }
+
+    deinit {
+        file.removeTemporaryFile()
     }
 
     func start(onEnd: @escaping @Sendable () async -> Void) async throws {
         let startTime = DispatchTime.now()
         let sampleRate = format.sampleRate
         let chunk = Int(sampleRate * 0.02)
+        var position = 0
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now(), repeating: 0.02)
         timer.setEventHandler { [weak self] in
             guard let self else { return }
             let elapsed = Double(DispatchTime.now().uptimeNanoseconds - startTime.uptimeNanoseconds) / 1e9
-            let due = min(samples.count, Int(elapsed * speed * sampleRate))
-            while position < due {
-                let count = min(chunk, due - position)
-                if let buffer = buffer(from: position, count: count) { onBuffer(buffer) }
-                position += count
+            let due = Int(elapsed * speed * sampleRate)
+            while position < due, let buffer = nextBuffer(count: min(chunk, due - position)) {
+                position += Int(buffer.frameLength)
+                onBuffer(buffer)
             }
-            if position >= samples.count {
+            if endOfFile, pendingStart >= pending.count {
                 self.timer?.cancel()
                 self.timer = nil
+                file.removeTemporaryFile()
                 Task { await onEnd() }
             }
         }
@@ -143,11 +168,18 @@ final class FileAudioSource: LiveAudioSource, @unchecked Sendable {
         }
     }
 
-    private func buffer(from start: Int, count: Int) -> AVAudioPCMBuffer? {
-        guard let floats = AVAudioPCMBuffer(pcmFormat: floatFormat, frameCapacity: AVAudioFrameCount(count)),
+    /// The next `count` samples (fewer at the end of the file) in `format`, or nil once all are delivered.
+    private func nextBuffer(count: Int) -> AVAudioPCMBuffer? {
+        while pending.count - pendingStart < count, !endOfFile {
+            decodeMore()
+        }
+        let count = min(count, pending.count - pendingStart)
+        guard count > 0,
+              let floats = AVAudioPCMBuffer(pcmFormat: floatFormat, frameCapacity: AVAudioFrameCount(count)),
               let channel = floats.floatChannelData?[0] else { return nil }
         floats.frameLength = AVAudioFrameCount(count)
-        samples.withUnsafeBufferPointer { channel.update(from: $0.baseAddress! + start, count: count) }
+        pending.withUnsafeBufferPointer { channel.update(from: $0.baseAddress! + pendingStart, count: count) }
+        pendingStart += count
         guard let converter else { return floats }
 
         guard let converted = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)) else { return nil }
@@ -166,73 +198,33 @@ final class FileAudioSource: LiveAudioSource, @unchecked Sendable {
         return error == nil ? converted : nil
     }
 
-    /// Reads and converts the file in pieces, so a long recording isn't held at its original sample rate.
-    private static func decodeWithAVFoundation(_ url: URL, to format: AVAudioFormat) throws -> [Float] {
-        let file = try AVAudioFile(forReading: url)
-        guard let converter = AVAudioConverter(from: file.processingFormat, to: format),
-              let input = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 16384),
-              let output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16384) else {
-            throw ListenError.noCompatibleAudioFormat
+    /// Decodes up to a second more of the file into `pending`.
+    private func decodeMore() {
+        // Let go of what's been delivered
+        if pendingStart > 0 {
+            pending.removeFirst(pendingStart)
+            pendingStart = 0
         }
-        converter.downmix = true
-        var samples: [Float] = []
-        nonisolated(unsafe) let source = input
-        nonisolated(unsafe) var readError: Error?
-        var status: AVAudioConverterOutputStatus
-        repeat {
-            output.frameLength = 0
-            var error: NSError?
-            status = converter.convert(to: output, error: &error) { _, inputStatus in
-                do {
-                    try file.read(into: source)
-                } catch {
-                    readError = error
-                }
-                guard readError == nil, source.frameLength > 0 else {
-                    inputStatus.pointee = .endOfStream
-                    return nil
-                }
-                inputStatus.pointee = .haveData
-                return source
+        decodedBuffer.frameLength = 0
+        let audioFile = file.audioFile
+        nonisolated(unsafe) let input = fileBuffer
+        var error: NSError?
+        let status = decoder.convert(to: decodedBuffer, error: &error) { _, inputStatus in
+            // `prepare` checked that the whole file decodes, so a read error here is the end of it
+            // A pool per read, as in `TranscriptionAudioFile`: the timer's queue doesn't drain one
+            autoreleasepool {
+                do { try audioFile.read(into: input) } catch { input.frameLength = 0 }
             }
-            if let error { throw error }
-            if let channel = output.floatChannelData?[0] {
-                samples.append(contentsOf: UnsafeBufferPointer(start: channel, count: Int(output.frameLength)))
+            guard input.frameLength > 0 else {
+                inputStatus.pointee = .endOfStream
+                return nil
             }
-        } while status == .haveData
-        // Some recordings have packets AVFoundation can't decode. Stopping there would quietly cut the
-        // recording short, so fail instead and let ffmpeg read it.
-        if let readError { throw readError }
-        let expected = Double(file.length) * format.sampleRate / file.processingFormat.sampleRate
-        if Double(samples.count) < expected - format.sampleRate {
-            throw ListenError.unreadableInput(url.path, reason: "AVFoundation decoded only part of it.")
+            inputStatus.pointee = .haveData
+            return input
         }
-        return samples
-    }
-
-    private static func decodeWithFFmpeg(_ url: URL, sampleRate: Double) throws -> [Float] {
-        let process = Process()
-        process.executableURL = URL(filePath: "/usr/bin/env")
-        process.arguments = [
-            "ffmpeg", "-nostdin", "-loglevel", "error", "-i", url.path,
-            "-vn", "-ac", "1", "-ar", String(Int(sampleRate)), "-f", "f32le", "-",
-        ]
-        let output = Pipe()
-        let errors = Pipe()
-        process.standardOutput = output
-        process.standardError = errors
-        try process.run()
-        let data = output.fileHandleForReading.readDataToEndOfFile()
-        let message = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else {
-            throw ListenError.unreadableInput(
-                url.path,
-                reason: process.terminationStatus == 127
-                    ? "AVFoundation can't read all of it; install ffmpeg (brew install ffmpeg) to read MKV, other formats and recordings with damaged packets."
-                    : message.trimmingCharacters(in: .whitespacesAndNewlines)
-            )
+        if let channel = decodedBuffer.floatChannelData?[0] {
+            pending.append(contentsOf: UnsafeBufferPointer(start: channel, count: Int(decodedBuffer.frameLength)))
         }
-        return data.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+        if error != nil || status != .haveData { endOfFile = true }
     }
 }

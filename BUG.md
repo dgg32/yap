@@ -15,7 +15,10 @@ Japanese readings (G1–G5). Round 12 (2026-12-05) restructured the output into 
 ran `yap web`'s captioning in-process, fixed A5/R10, A6, J4, A3, S4, S7, C8, E7, C6, S1, C9, R13, R7, E6 and L9, and put the tests in CI.
 Round 13 (2026-12-05) reviewed the refactoring itself — the caption events, the assembler, the
 preview text and `yap web` — for errors and costs, and fixed H1, H4 and H6; H2, H3, H5 and H7
-turned out not to be bugs. This
+turned out not to be bugs. Round 14 (2026-12-20) moved the Whisper loop's timing rules into
+`UtteranceSegmenter`, tested on scripted speech decisions (the same CER on two VIVANT clips, 20.75 %
+vs 20.9 % over two runs each, within run-to-run noise), refused the Apple-only options with Whisper,
+and fixed R11. This
 file lists what is **still open**, then a one-line record of what was fixed, then what was checked
 and is *not* a bug. The full write-ups of fixed findings, with their measurements, are in git
 history (`git log -p BUG.md`).
@@ -32,7 +35,6 @@ Nothing High is open.
 | ID | Severity | Area | One line |
 |---|---|---|---|
 | [L2](#l2) | Low | Latency | Speech with no pause gets no final text for 10 s |
-| [R11](#r11) | Low | Memory | `--input` decodes the whole file into memory (≈96 MB for 25 minutes) |
 | [R12](#r12) | Low | Quality · VAD | With `--vad energy`, dialogue quieter than 2× the music bed isn't detected (old N1/N2) |
 | [B4](#b4) | Low | Translation | The translation source language always comes from `--locale` |
 
@@ -43,12 +45,6 @@ With the preview running, an utterance is cut at a detected pause, and only afte
 is none. The Silero VAD finds pauses under music, so this only affects genuinely continuous
 speech. The README documents it. Kept as a known trade-off: cutting earlier gives Whisper less
 context.
-
-<a id="r11"></a>
-### R11 — Low: `--input` holds the whole recording in memory
-
-`FileAudioSource` decodes the file into one `[Float]` (16 kHz mono), which is ≈96 MB for a
-25-minute episode. Fine for clips; a streaming decoder would avoid it.
 
 <a id="r12"></a>
 ### R12 — Low: `--vad energy` still has N1/N2
@@ -78,6 +74,7 @@ from a language other than the one being recognised. Fine until someone asks for
 
 | ID | Round | Was | Fix |
 |---|---|---|---|
+| R11 | 14 | `listen --input` decoded the whole recording into one array before playing it (≈96 MB for 25 minutes). Found along the way: the read-through check that `transcribe` and now `listen --input` use to catch undecodable packets (R14) kept every decoded chunk until it finished, because nothing drains autoreleased memory on that thread: ≈300 MB for 25 minutes of AAC, roughly 3 GB for the 4-hour recording of R14 | `FileAudioSource` decodes about a second ahead as it plays, and gets the file from `TranscriptionAudioFile.prepare`, so a file AVFoundation can't fully decode goes through ffmpeg to a temporary 16 kHz WAV on disk, as in `transcribe`. Each read is in its own autorelease pool. Measured with `footprint` while playing a 25-minute AAC clip at 10×: 346 MB at 10 s and 101 MB at 80 s before, a steady 9–10 MB after. Cue times on 40 s m4a and MKV clips are unchanged. Without ffmpeg, a format AVFoundation can't open (MKV) now says to install it, instead of failing in the exporter. |
 | H1 | 13 | A translation with fewer words than cues was repeated on them: "Go now" over three cues read "Go", "Go", "now" | `shareOut` gives each word to one cue, in order from the first; the cues after the last word have no translation ("Go", "now", —). |
 | H4 | 13 | The vocabulary prompt was fitted to 160 tokens by trying every shorter list, re-tokenizing each (quadratic in the list) | The list is tokenized whole once, and only if it's too long, the longest prefix that fits is found by halving (8 tokenizations for 200 terms). The same terms are kept: 14 of a 200-term test list, before and after. |
 | H6 | 13 | `shareOut` force-unwrapped the best cut of a range that only an invariant kept non-empty | `guard let … else { break }`. |

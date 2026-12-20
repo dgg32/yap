@@ -272,15 +272,13 @@ extension Listen {
             segments.map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }.joined()
         }
         var analyzedUpTo = 0
-        /// End of the last speech that was finalized, to tell when the speaker has gone quiet.
-        var lastSpeechEnd = 0
-        var lastDecodedEnd = 0
-        let padding = Int(sampleRate * 0.2)
         var previewFlushed = false
-        /// A transcription of the utterance ending at `speechEnd`, made before its pause was confirmed.
-        var speculative: (speechEnd: Int, length: Int, segments: [TranscriptionSegment], notes: [String])?
+        var segmenter = UtteranceSegmenter(sampleRate: sampleRate)
+        /// The speculative decode `segmenter` holds the position of: final lines for that audio if its
+        /// pause is confirmed, and the filter notes to report with them.
+        var speculative: (segments: [TranscriptionSegment], notes: [String])?
 
-        while true {
+        capture: while true {
             let (samples, offset, finished) = audio.snapshot()
             if finished, !previewFlushed {
                 // Apple's transcriber holds back its text for the last words until its input ends;
@@ -294,51 +292,28 @@ extension Listen {
                 analyzedUpTo = end
             }
 
-            // Wait for some new audio between decodes
-            if !finished, end - lastDecodedEnd < Int(sampleRate * 0.3) {
+            switch segmenter.next(offset: offset, end: end, finished: finished, activity: activity) {
+            case .wait:
                 try await Task.sleep(for: .milliseconds(100))
-                continue
-            }
-            lastDecodedEnd = end
 
-            guard let speechStart = activity.firstSpeech(in: offset..<end).map({ $0 - offset }) else {
+            case let .silence(dropUpTo, commitUpTo, endsLine):
                 // Nothing worth transcribing; keep a short tail in case speech is starting
-                audio.drop(upTo: end - Int(sampleRate * 0.3))
-                // The current line ends once the speaker has been quiet for a while
-                await output.commit(upTo: Double(end) / sampleRate - 0.3, endsLine: end - lastSpeechEnd >= Int(sampleRate * 0.8))
-                if finished { break }
-                continue
-            }
-            if speechStart > padding {
-                // Trim leading silence so timestamps and decoding start near the speech
-                audio.drop(upTo: offset + speechStart - padding)
-                lastDecodedEnd = 0
-                continue
-            }
+                audio.drop(upTo: dropUpTo)
+                await output.commit(upTo: commitUpTo, endsLine: endsLine)
+                if finished { break capture }
 
-            // A pause ends the utterance before it, even if it fell between two decodes. A short utterance
-            // needs a longer pause, so a sentence isn't cut into fragments too short to transcribe well;
-            // a pause still growing at the end of the audio is checked again on the next pass.
-            var searchFrom = offset
-            var acceptedPause: Range<Int>?
-            while let pause = activity.firstPause(in: searchFrom..<end, minimumLength: Int(sampleRate * 0.4)) {
-                let utteranceLength = Double(pause.lowerBound - offset) / sampleRate
-                let pauseLength = Double(pause.count) / sampleRate
-                if finished || utteranceLength >= 3 || pauseLength >= 0.8 {
-                    acceptedPause = pause
-                    break
-                }
-                searchFrom = pause.upperBound
-            }
-            if let pause = acceptedPause.map({ ($0.lowerBound - offset)..<($0.upperBound - offset) }) {
-                let utterance = Array(samples[..<min(samples.count, pause.lowerBound + padding)])
+            case let .trimLeading(dropUpTo):
+                audio.drop(upTo: dropUpTo)
+
+            case let .finalize(length, speechEnd, reusesSpeculation, discardsSpeculation, dropUpTo, commitUpTo, endsLine, reason):
+                let utterance = Array(samples[..<length])
                 let segments: [TranscriptionSegment]
-                if let speculative, speculative.speechEnd == offset + pause.lowerBound, speculative.length == utterance.count {
+                if reusesSpeculation, let speculative {
                     segments = speculative.segments
                     DebugFilters.report(speculative.notes)
                     timing?.speculationUsed()
                 } else {
-                    if speculative != nil { timing?.speculationWasted() }
+                    if discardsSpeculation { timing?.speculationWasted() }
                     segments = try await transcribe(utterance)
                     DebugFilters.report(decodeNotes)
                 }
@@ -348,78 +323,29 @@ extension Listen {
                 for segment in segments {
                     try await emitFinal(segment, offset: offset, audio: utterance)
                 }
-                audio.drop(upTo: offset + pause.upperBound - padding)
-                lastSpeechEnd = offset + pause.lowerBound
-                await output.commit(
-                    upTo: Double(offset + pause.upperBound - padding) / sampleRate,
-                    endsLine: pause.count >= Int(sampleRate * 0.8)
-                )
-                timing?.lineWritten(speechEnd: offset + pause.lowerBound, audioLength: utterance.count, reason: "pause")
-                lastDecodedEnd = 0
-                continue
-            }
+                audio.drop(upTo: dropUpTo)
+                await output.commit(upTo: commitUpTo, endsLine: endsLine)
+                if reason == .end { break capture }
+                timing?.lineWritten(speechEnd: speechEnd, audioLength: length, reason: reason.rawValue)
 
-            // The speaker may have stopped: transcribe now, while the pause is confirmed, and use the
-            // result if it is. If speech resumes instead, the result is thrown away.
-            if !finished, let silence = activity.trailingSilence(in: offset..<end),
-               end - silence >= Int(sampleRate * 0.2), speculative?.speechEnd != silence {
-                if speculative != nil { timing?.speculationWasted() }
-                let utterance = Array(samples[..<min(samples.count, silence - offset + padding)])
-                let segments = try await transcribe(utterance)
-                speculative = (silence, utterance.count, segments, decodeNotes)
+            case let .speculate(length, _, discardsSpeculation):
+                if discardsSpeculation { timing?.speculationWasted() }
+                let segments = try await transcribe(Array(samples[..<length]))
+                speculative = (segments, decodeNotes)
                 if showsWhisperTentative {
                     output.whisperTentative = tentativeText(segments)
                     output.render()
                 }
-                // Check again soon: the pause may be confirmed by now
-                lastDecodedEnd = end - Int(sampleRate * 0.2)
-                continue
-            }
 
-            let duration = Double(samples.count) / sampleRate
-            if !finished {
-                // Without a pause (e.g. over loud music), split long speech at its quietest moment,
-                // well inside Whisper's 30 s window
-                lastDecodedEnd = end - Int(sampleRate * 0.2)
-                guard duration >= 10 else {
-                    if showsWhisperTentative, ContinuousClock.now - lastTentativeDecode >= .seconds(1) {
-                        let notes = decodeNotes
-                        output.whisperTentative = tentativeText(try await transcribe(samples))
-                        decodeNotes = notes
-                        lastTentativeDecode = .now
-                        output.render()
-                    }
-                    continue
+            case .continuing:
+                if showsWhisperTentative, ContinuousClock.now - lastTentativeDecode >= .seconds(1) {
+                    let notes = decodeNotes
+                    output.whisperTentative = tentativeText(try await transcribe(samples))
+                    decodeNotes = notes
+                    lastTentativeDecode = .now
+                    output.render()
                 }
-                let split = activity.quietestPoint(
-                    in: (offset + Int(sampleRate * 4))..<min(end - Int(sampleRate * 1), offset + Int(sampleRate * 25))
-                ) - offset
-                let chunk = Array(samples[..<split])
-                let segments = try await transcribe(chunk)
-                DebugFilters.report(decodeNotes)
-                output.whisperTentative = ""
-                for segment in segments {
-                    try await emitFinal(segment, offset: offset, audio: chunk)
-                }
-                audio.drop(upTo: offset + split)
-                lastSpeechEnd = offset + split
-                await output.commit(upTo: Double(offset + split) / sampleRate, endsLine: false)
-                timing?.lineWritten(speechEnd: offset + split, audioLength: split, reason: "split")
-                lastDecodedEnd = 0
-                continue
             }
-
-            // The audio has ended: what's left is the last utterance
-            let segments = try await transcribe(samples)
-            DebugFilters.report(decodeNotes)
-            output.whisperTentative = ""
-            for segment in segments {
-                try await emitFinal(segment, offset: offset, audio: samples)
-            }
-            audio.drop(upTo: end)
-            lastSpeechEnd = end
-            await output.commit(upTo: Double(end) / sampleRate, endsLine: true)
-            break
         }
 
         preview?.stop()

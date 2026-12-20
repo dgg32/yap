@@ -208,7 +208,7 @@ With `--engine whisper`, the dimmed text comes from Apple's engine, so words app
 | Captions | Word by word, very responsive | Apple's words as you listen, replaced by Whisper's sentence at each pause |
 | Accuracy | Good | Better, especially for names and non-English speech |
 | `--vocabulary` | Accepted, but has little visible effect | Steers spelling of the listed terms |
-| `--fast`, `--censor`, `--word-timestamps` | Supported | Ignored |
+| `--fast`, `--censor`, `--word-timestamps` | Supported | Rejected (an error, so they aren't silently ignored) |
 | `--max-length` | Splits timed output into sentences | Splits timed output into even pieces at word boundaries |
 
 #### Setting up Whisper

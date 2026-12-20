@@ -83,6 +83,13 @@ import WhisperKit
         #expect(throws: (any Error).self) { try Listen.parse(["--no-filter", "confidence"]) }
         #expect(throws: (any Error).self) { try Listen.parse(["--engine", "whisper", "--no-filter", "loudness"]) }
     }
+
+    /// Options only Apple's engine has are refused with Whisper rather than quietly ignored.
+    @Test(arguments: ["--censor", "--word-timestamps", "--no-fast"])
+    func appleOnlyOptionsAreRejectedWithWhisper(option: String) throws {
+        #expect(throws: (any Error).self) { try Listen.parse(["--engine", "whisper", option]) }
+        _ = try Listen.parse([option])
+    }
 }
 
 /// BUG.md S1: say which model was loaded, and list the real names when one is mistyped.

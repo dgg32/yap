@@ -34,6 +34,13 @@ struct TranscriptionAudioFile {
             if let converted = try convertWithFFmpeg(url, to: temporaryURL.appendingPathExtension("wav")) {
                 return Self(audioFile: try AVAudioFile(forReading: converted), temporaryURL: converted)
             }
+            // The exporter reads files with AVFoundation too, so it can't open what AVAudioFile couldn't
+            guard opened != nil else {
+                throw TranscriptionError.unreadableAudio(
+                    url.path,
+                    "AVFoundation can't read this format. Install ffmpeg (brew install ffmpeg) to read MKV and other formats."
+                )
+            }
             let converted = temporaryURL.appendingPathExtension("m4a")
             let asset = AVURLAsset(url: url)
             guard let exportSession = AVAssetExportSession(
@@ -75,9 +82,14 @@ struct TranscriptionAudioFile {
         var decoded: AVAudioFramePosition = 0
         do {
             while probe.framePosition < expectedLength {
-                try probe.read(into: buffer)
-                guard buffer.frameLength > 0 else { break }
-                decoded += AVAudioFramePosition(buffer.frameLength)
+                // Each read autoreleases what it decoded, and nothing drains it on this thread until the
+                // loop ends: without a pool per read, checking 25 minutes of AAC held ≈300 MB
+                let read = try autoreleasepool {
+                    try probe.read(into: buffer)
+                    return buffer.frameLength
+                }
+                guard read > 0 else { break }
+                decoded += AVAudioFramePosition(read)
             }
         } catch {
             return false

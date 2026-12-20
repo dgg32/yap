@@ -25,12 +25,15 @@ jobs:
   homebrew:
     needs: release
     name: Bump Homebrew formula
+    # The tap to update, such as owner/homebrew-tools, set as the repository variable HOMEBREW_TAP.
+    # Without it the release is still published; there's just no formula to bump.
+    if: vars.HOMEBREW_TAP != ''
     runs-on: ubuntu-latest
     environment: Env
     steps:
       - uses: mislav/bump-homebrew-formula-action@v3
         with:
-          homebrew-tap: finnvoor/homebrew-tools
-          download-url: https://github.com/finnvoor/yap/releases/download/${{ github.ref_name }}/yap-${{ github.ref_name }}.tar.gz
+          homebrew-tap: ${{ vars.HOMEBREW_TAP }}
+          download-url: https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/yap-${{ github.ref_name }}.tar.gz
         env:
           COMMITTER_TOKEN: ${{ secrets.COMMITTER_TOKEN }}

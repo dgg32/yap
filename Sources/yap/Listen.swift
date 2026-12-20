@@ -152,6 +152,14 @@ struct Listen: AsyncParsableCommand {
         if !noFilter.isEmpty, engine != .whisper {
             throw ValidationError("--no-filter requires --engine whisper.")
         }
+        // Options of Apple's engine that Whisper has no counterpart for: rejected rather than ignored
+        if engine == .whisper {
+            let unsupported = [censor ? "--censor" : nil, wordTimestamps ? "--word-timestamps" : nil, fast ? nil : "--no-fast"]
+                .compactMap(\.self)
+            if !unsupported.isEmpty {
+                throw ValidationError("\(unsupported.joined(separator: ", ")) only work\(unsupported.count == 1 ? "s" : "") with --engine apple.")
+            }
+        }
         if inputSpeed <= 0 {
             throw ValidationError("--input-speed must be greater than 0.")
         }
