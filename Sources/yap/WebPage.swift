@@ -57,7 +57,9 @@ header h1 { font-size: 16px; margin: 0; font-weight: 700; letter-spacing: .02em;
 .actions { display: flex; gap: 8px; }
 
 main { flex: 1; display: flex; min-height: 0; }
-#transcript { flex: 1; overflow-y: auto; padding: 24px max(24px, 6vw) 40vh; }
+/* The transcript scrolls above; the words still being heard sit in a bar of fixed height below it */
+#stage { flex: 1; display: flex; flex-direction: column; min-width: 0; position: relative; }
+#transcript { flex: 1; overflow-y: auto; padding: 24px max(24px, 6vw) 24px; }
 .session-head {
   display: flex; align-items: center; gap: 10px; color: var(--faint); font-size: 12px;
   margin: 28px 0 14px; text-transform: none;
@@ -82,16 +84,23 @@ body.no-trans .trans { display: none; }
 .copy { -webkit-user-select: none; user-select: none; float: right; opacity: 0; font-size: 12px; padding: 2px 8px; margin-top: 6px; }
 .line:hover .copy { opacity: .8; }
 
-#live { font-size: var(--size); line-height: 1.75; min-height: calc(var(--size) * 1.8); padding: 10px 0; }
-#live .final { font-weight: 500; }
-#live .tentative { color: var(--muted); }
+#live {
+  --live-size: calc(var(--size) * .8);
+  flex: none; height: calc(var(--live-size) * 1.6 * 2 + 24px); padding: 12px max(24px, 6vw);
+  font-size: var(--live-size); line-height: 1.6; color: var(--muted);
+  border-top: 1px solid var(--line); background: var(--panel);
+}
+/* Two lines, the newest words kept in view as the text grows */
+#live .text { height: calc(var(--live-size) * 1.6 * 2); overflow: hidden; display: flex; flex-direction: column; justify-content: flex-end; }
+#live .final { color: var(--text); opacity: .8; }
+#live:empty::before { content: attr(data-placeholder); color: var(--faint); font-size: 15px; }
 
 body.caption #transcript { display: flex; flex-direction: column; justify-content: flex-end; padding-bottom: 24px; }
 body.caption .line:not(.recent), body.caption .session-head { display: none; }
 body.caption { --size: 40px; }
 
 #jump {
-  position: fixed; bottom: 22px; left: 50%; transform: translateX(-50%);
+  position: absolute; bottom: calc(var(--size) * .8 * 1.6 * 2 + 40px); left: 50%; transform: translateX(-50%);
   display: none; box-shadow: 0 4px 18px rgba(0,0,0,.35);
 }
 #jump.show { display: block; }
@@ -127,7 +136,7 @@ textarea { min-height: 110px; resize: vertical; font-family: ui-monospace, Menlo
 input[type=range] { width: 100%; }
 @media (max-width: 820px) {
   aside { position: fixed; inset: 53px 0 0 auto; width: min(380px, 100vw); z-index: 5; }
-  #transcript { padding-left: 16px; padding-right: 16px; }
+  #transcript, #live { padding-left: 16px; padding-right: 16px; }
 }
 </style>
 </head>
@@ -147,11 +156,14 @@ input[type=range] { width: 100%; }
   </div>
 </header>
 <main>
+  <div id="stage">
   <div id="transcript">
     <div class="empty" id="empty">Play something with speech on this Mac, and the captions appear here.<br>
       <span style="font-size:13px">Captions need System Audio Recording permission for the terminal that runs <b>yap web</b> (Screen Recording if you capture with screen recording).</span></div>
     <div id="sections"></div>
-    <div id="live" lang="ja"></div>
+  </div>
+  <div id="live" lang="ja" data-placeholder=""></div>
+  <button id="jump">↓ Latest</button>
   </div>
   <aside>
     <div id="keyWarning" class="banner warn" hidden>
@@ -286,7 +298,6 @@ input[type=range] { width: 100%; }
     <div id="logs"></div>
   </aside>
 </main>
-<button id="jump">↓ Latest</button>
 
 <script>
 const $ = (id) => document.getElementById(id);
@@ -440,12 +451,18 @@ function markRecent() {
   [...all].slice(-2).forEach((e) => e.classList.add("recent"));
 }
 
+// Words still being heard go to the bar under the transcript, which only gets whole lines. Updating
+// the bar doesn't scroll the transcript.
 function renderLive(ev) {
+  if (!ev.final && !ev.tentative) { liveEl.replaceChildren(); return; }
+  const text = document.createElement("div"); text.className = "text";
+  const words = document.createElement("div");
   const f = document.createElement("span"); f.className = "final"; f.textContent = ev.final;
   const t = document.createElement("span"); t.className = "tentative"; t.textContent = ev.tentative;
-  liveEl.replaceChildren(f, t);
-  if (ev.final || ev.tentative) $("empty").hidden = true;
-  scrollToEnd();
+  words.append(f, t);
+  text.append(words);
+  liveEl.replaceChildren(text);
+  $("empty").hidden = true;
 }
 
 // ---------- Status ----------
@@ -456,6 +473,7 @@ function setState(ev) {
   $("message").textContent = ev.message || "";
   $("message").title = ev.message || "";
   $("toggle").textContent = running ? "Stop" : "Start";
+  liveEl.dataset.placeholder = ev.state === "listening" ? "Listening…" : "";
   if (!running) liveEl.replaceChildren();
 }
 function addLog(text) {
