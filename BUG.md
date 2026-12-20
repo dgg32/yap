@@ -5,26 +5,30 @@ and the Whisper engine. The target workload is
 `yap listen -l ja-JP --engine whisper --vocabulary seiya.txt`: live Japanese captions of an anime
 with background music.
 
-Four review rounds so far (2026-10-24 to 2026-10-26), plus a latency round measured on four
-clips of an NHK drama (8.8 minutes of dialogue, with reference subtitles). A fifth round (2026-10-27)
-was a code read-through for errors, stray edits and logic errors rather than a feature review;
-round 6 fixed what it found, except C6, C8 and C9. Round 9 (2026-11-21) reviewed the LLM
-translator and the `--correct` feature; round 10 (the same day) fixed E1, E3, E4, E5 and E8 and
-measured E2. Round 11 (2026-11-28) brought over what the jp-reader project learned about
-Japanese readings (G1–G5). Round 12 (2026-12-05) restructured the output into caption events,
-ran `yap web`'s captioning in-process, fixed A5/R10, A6, J4, A3, S4, S7, C8, E7, C6, S1, C9, R13, R7, E6 and L9, and put the tests in CI.
-Round 13 (2026-12-05) reviewed the refactoring itself — the caption events, the assembler, the
-preview text and `yap web` — for errors and costs, and fixed H1, H4 and H6; H2, H3, H5 and H7
-turned out not to be bugs. Round 14 (2026-12-20) moved the Whisper loop's timing rules into
-`UtteranceSegmenter`, tested on scripted speech decisions (the same CER on two VIVANT clips, 20.75 %
-vs 20.9 % over two runs each, within run-to-run noise), refused the Apple-only options with Whisper,
-and fixed R11. Round 15 (the same day) added `--replay` and a ten-clip VIVANT set
-(`Tests/video/vivant/clips.txt`), prompted Whisper with only the vocabulary terms Apple heard (V2), and
-measured two ideas that were rejected (below). Round 16 (the same day) spaced the Japanese pieces of a
-line apart (C9) and fixed W1, a lost first word. Round 17 (the same day) read the round 14–16 code
-again and ran ep01 and clip1 through it: W1's lead-in has brought overlapping subtitle cues back
-(W2), the silence path now decodes audio it has already committed (W3), `--replay` can't wait for a
-whole fallback sentence (R15), and five smaller things (V3, V4, E9, C12, C13). Nothing was fixed.
+Rounds so far:
+
+* **1–4** (2026-10-24 to 10-26): reviews of quality and latency, and a latency round measured on four
+  clips of an NHK drama (8.8 minutes of dialogue, with reference subtitles).
+* **5** (2026-10-27): a read-through for errors, stray edits and logic errors. **6** fixed what it
+  found, except C6, C8 and C9.
+* **7**: R14, recordings AVFoundation can't decode all the way through.
+* **8** (2026-11-15): models and the vocabulary's cost, measured on the drama clips (below); V1.
+* **9** (2026-11-21): the LLM translator and `--correct`. **10** (the same day) fixed E1, E3, E4, E5 and
+  E8 and measured E2.
+* **11** (2026-11-28): Japanese readings, from what the jp-reader project learned (G1–G5).
+* **12** (2026-12-05): the output restructured into caption events, `yap web`'s captioning run
+  in-process, the tests put in CI; fixed A5/R10, A6, J4, A3, S4, S7, C8, E7, C6, S1, C9, R13, R7, E6 and L9.
+* **13** (2026-12-05): a review of that refactoring for errors and costs; fixed H1, H4 and H6. H2, H3,
+  H5 and H7 turned out not to be bugs.
+* **14** (2026-12-20): the Whisper loop's timing rules moved into `UtteranceSegmenter`, tested on
+  scripted speech decisions (the same CER on two VIVANT clips, 20.75 % vs 20.9 %, within run-to-run
+  noise); the Apple-only options refused with Whisper; R11.
+* **15** (the same day): `--replay` and a ten-clip VIVANT set (`Tests/video/vivant/clips.txt`); V2; two
+  ideas measured and rejected (below).
+* **16** (the same day): a space between the Japanese pieces of a line (C9); W1, a lost first word.
+* **17** (the same day): a read-through of rounds 14–16, run on ep01 and clip1, which found W2, W3, R15,
+  V3, V4, E9, C12 and C13. **18** (the same day) fixed all eight.
+
 This file lists what is **still open**, then a one-line record of what was fixed, then what was
 checked and is *not* a bug. The full write-ups of fixed findings, with their measurements, are in git
 history (`git log -p BUG.md`).
@@ -36,42 +40,13 @@ under specific conditions · **Low** = minor, cosmetic or hygiene.
 
 ## Open
 
-Nothing High is open.
+Nothing High or Medium is open.
 
 | ID | Severity | Area | One line |
 |---|---|---|---|
-| [W2](#w2) | Medium | Subtitles | Cues overlap again: the next line can start up to 0.2 s before the previous one ends |
 | [L2](#l2) | Low | Latency | Speech with no pause gets no final text for 10 s |
 | [R12](#r12) | Low | Quality · VAD | With `--vad energy`, dialogue quieter than 2× the music bed isn't detected (old N1/N2) |
 | [B4](#b4) | Low | Translation | The translation source language always comes from `--locale` |
-| [W3](#w3) | Low | Quality · VAD | The silence path commits 0.3 s of audio and then decodes it again; a fallback there can be repeated |
-| [R15](#r15) | Low | `--replay` | Apple has only final text there, so a fallback never waits and comes out in pieces |
-| [V3](#v3) | Low | Vocabulary | The heard-terms prompt is cut with `.suffix(160)`: first terms dropped, one cut in half |
-| [V4](#v4) | Low | Vocabulary | A two-kana reading matches inside any word (アリ ← ありません) |
-| [E9](#e9) | Low | LLM | `clean` strips the 「」 around a whole line, and the `--correct` check accepts it |
-| [C12](#c12) | Low | Capture | `stop()` leaves the silence-padding timer running, feeding silence into the pending audio |
-| [C13](#c13) | Low | Tooling | `reading_cer.py` counts a `--reading` run's reading lines as insertions |
-
-<a id="w2"></a>
-### W2 — Medium: subtitle cues overlap again
-
-Round 16 made the next utterance start at the beginning of the pause
-(`dropUpTo = max(pause.lowerBound, pause.upperBound - leadIn)`), while the decode before it still runs
-0.2 s past the pause's start (`padding`). A Whisper line that fills its padding therefore ends at
-`pause.lowerBound + 0.2 s`, and the next one can start at `pause.lowerBound`. Each text line is timed by
-its own `CueTimeline`, which only keeps cues apart *within* a line, so nothing clamps the two.
-
-Measured: ep01 in replay has 5 overlapping pairs among 30 cues (64–199 ms), and the same five in a live
-run at `--input-speed 2`; with `YAP_LEAD_IN=0.2`, the value before round 16, the same clip has none.
-clip1 in real time with `--vocabulary seiya.txt` has 4 among 34 (151–199 ms).
-Against the broadcast subtitles, which carry 「ただね こちらは相当今 ダメージを受けてます 正直なところ。」
-as one cue from 24.52 s to 29.82 s, yap's first cue ends at 28.359 s and its second starts at 28.160 s,
-199 ms earlier. Text output and CER are unaffected (the times come from Whisper's own segments), but
-SRT, VTT and JSON show two cues at once, or cut the first one short. The round 13 note that "the cues'
-times don't overlap" no longer holds.
-
-Two ways out: clamp a line's start to the previous line's end in `CaptionAssembler.add`, or report a
-segment's end as at most `length - padding`, so the padding a decode is given isn't reported as speech.
 
 <a id="l2"></a>
 ### L2 — Low: no final text for 10 s of speech without a pause
@@ -103,89 +78,20 @@ for pauses.
 That's consistent, because Whisper is told the same language, but there's no way to translate
 from a language other than the one being recognised. Fine until someone asks for it.
 
-<a id="w3"></a>
-### W3 — Low: the silence path decodes audio it has already committed
-
-When `UtteranceSegmenter` finds no speech it keeps `max(0.3, leadIn)` = 0.6 s of trailing audio, but
-commits only up to `end - 0.3 s`. The 0.3 s between the two is committed (and settled against Apple's
-text) and then decoded again as the head of the next utterance. Before round 16 both were `end - 0.3 s`.
-
-Scripted run at 10 samples a second: silence up to 0.9 s, then speech. The last silence step commits
-0.6 s and drops to 0.3 s, and the utterance that follows starts at 0.4 s; had the speech been detected
-inside the kept tail it would have started at 0.3 s. Where Apple heard speech in that committed stretch
-and Silero didn't (the L9 case), the fallback line is written there and Whisper then transcribes the same
-audio again. No duplicate came out of two runs on ep01 (replay and 2× live), so this is a risk, not a
-measured loss. Committing up to `dropUpTo` instead of `end - 0.3 s` restores the old geometry and keeps
-the lead-in.
-
-<a id="r15"></a>
-### R15 — Low: `--replay` can't wait for a whole fallback sentence
-
-In replay Apple has heard the whole recording before the first decode, so its text is all final results:
-`volatile` is empty, `estimatedCut == volatileConsumed`, and `unfinished` is always false in
-`PreviewText.settle`. The L9 wait (`mayWait`) therefore never applies, and a fallback is whatever Apple's
-words in the commit's time range are — cut at the commit boundary, mid-word when a word straddles it.
-
-On ep01 in replay: nine fallbacks, in pieces — 「ってき」 then 「ます。」, 「この」 then 「銀行」, 「みま」
-then 「せん」, two of them 0.3 s cues. The same clip live at `--input-speed 2`: three fallbacks, whole —
-「ってきます」, 「使用形態もお知らせしておけばよかったですね。」, and Apple's 「の銀行経済同じ」 in front
-of Whisper's line. Replay also falls back more often, because Apple's text is complete when the commit
-happens. So a replay CER measures a different fallback path than live captioning, and the round 15 and
-16 numbers (V2, W1) are for a path live doesn't take.
-
-<a id="v3"></a>
-### V3 — Low: the heard-terms prompt is cut with `.suffix(160)`
-
-`transcribe` builds the heard-terms prompt with `tokens(chosen.joined(separator: "、"), limit: 160)`, and
-`tokens` keeps the *last* `limit` tokens. Past 160 tokens of heard terms the first ones go silently and
-the cut can fall inside a term — the V1 bug, in the path V2 added; the whole-list path still trims by
-terms. The 30-term VIVANT list is 127 tokens, so none of the measured runs reach it. A 50-term list of
-the same kind is 229 tokens, of which `.suffix(160)` keeps 33 terms, drops 16 and cuts 「バトラカ」 in
-half. It takes a long list and an utterance (live: a volatile stretch) that mentions most of it; fitting
-the chosen terms by whole terms, as `vocabularyPrompt` does, would fix it.
-
-<a id="v4"></a>
-### V4 — Low: a two-kana reading matches inside any word
-
-`VocabularySelection.terms(heardIn:)` takes a term whose reading of two or more kana appears anywhere in
-the heard text's reading. On ep01, アリ was prompted for 「御社にぬか喜びをさせて申し訳ありませんが」 — あり
-inside ありません. Such a term costs prompt tokens on every decode of that utterance and can steer
-Whisper's spelling (アリません). Most names are longer and rarely collide; short ones (原, 薫, アリ,
-ドラム) do. Requiring the match to start and end where a word does, or a longer reading for the short
-terms, would keep the names that matter.
-
-<a id="e9"></a>
-### E9 — Low: `clean` strips the brackets around a whole line
-
-`LLMTranslator.clean` removes 「」 (and quotes) when they wrap the whole reply, and the `--correct` guard
-compares readings, which ignore punctuation. A line that is entirely a quoted phrase therefore loses its
-brackets when the model echoes it: `clean("「そうか」")` gives そうか, `soundsAlike("「そうか」", "そうか")`
-is true, and the corrected line is shown without them. `clean` is right for a bare translation; for
-`corrected` it should only strip quotes the model added around the line as a whole.
-
-<a id="c12"></a>
-### C12 — Low: `stop()` leaves the silence-padding timer running
-
-`AudioStreamDelegate.startSilencePadding` resumes a repeating timer and nothing cancels it: neither
-`ProcessTapAudioSource.stop()` nor `SystemAudioSource.stop()` does, and the delegate has no method for
-it. A stopped source keeps feeding 0.1 s of silence every 0.1 s into `PendingAudio` and the preview
-input for as long as it is alive — in `yap web`, until the session's `Run` is released; `yap listen`
-exits first. Releasing the timer along with the delegate doesn't crash on macOS 26 (checked with a
-standalone program), so this is a leak, not a crash.
-
-<a id="c13"></a>
-### C13 — Low: `reading_cer.py` counts a `--reading` run's readings
-
-`reading_cer.py` keeps every line that has kana, to drop `--translate` output, so a run made with
-`--reading` has its reading lines counted as insertions. `caption_cer.py` refuses `--reading` and
-`--translate` outright; this one should too, or drop the lines that follow a transcript line.
-
 ---
 
 ## Fixed
 
 | ID | Round | Was | Fix |
 |---|---|---|---|
+| W2 | 18 | Round 16's lead-in brought overlapping subtitle cues back: the next utterance's audio starts in the pause, while the decode before it runs 0.2 s past the pause's start, so Whisper could time a line to start before the last one ended (67 of 469 cues on ten VIVANT clips) | `CaptionAssembler.commit` starts each line where the last one written ended at the earliest. 0 of 415 overlap on the same clips. |
+| W3 | 18 | With the lead-in, the silence path committed 0.3 s of audio it kept for the next utterance and then decoded again, so a fallback there could be repeated | It commits up to the audio it drops (`end - max(0.3 s, leadIn)`). |
+| R15 | 18 | In `--replay` Apple's text is all final, so the L9 wait never applied and a fallback was cut at the commit boundary, often mid-word (nine in pieces on ep01, where live gave three whole) | `PreviewText.settle` also waits when a final result goes on past the cut with no punctuation there, which live captioning gets too. ep01: four fallbacks, mostly whole. Ten VIVANT clips in replay with W1–W3: CER 14.9 % → 14.4 %, reading CER 11.2 % → 10.7 %. |
+| V3 | 18 | The heard-terms prompt was cut with `.suffix(160)`: first terms dropped, one cut in half | Fitted by whole terms from the top of the list, like the whole list (`prompt(fitting:)`). |
+| V4 | 18 | A two-kana reading matched inside any word (アリ ← ありません) | A reading of two kana matches only a word of its own written in kanji or katakana (野木 → 乃木, ハラ → 原); three kana or more still match anywhere. On ep01, 「申し訳ありませんが」 now chooses no term. |
+| E9 | 18 | `clean` stripped the 「」 around a whole line, and the `--correct` check accepted it | `clean(_:keepingQuotesOf:)` leaves quotes the line itself had, for the correction and the reading. |
+| C12 | 18 | `stop()` left the silence-padding timer running | `AudioStreamDelegate.stopSilencePadding()`, called by both capture sources' `stop()`. |
+| C13 | 18 | `reading_cer.py` counted a `--reading` run's readings as insertions | Runs made with `--reading` are skipped, with a note on stderr. |
 | W1 | 16 | The first word of an utterance could be lost: 「いけません」, then 「黙ってりゃわかんないって」 came out as 「なんてりゃわかんないって」 (Political Lupin ep01, 38:39). Silero missed the soft 「だ」, counting it into the pause, and the next utterance's audio began 0.2 s before the speech it detected, so after 「だ」 | The next utterance starts 0.6 s before its detected speech, within the pause even where the audio just finalized overlaps it (`UtteranceSegmenter.leadIn`, `YAP_LEAD_IN` for experiments). On ten VIVANT clips in replay, CER 15.4 % → 14.9 % (7 of 10 better), insertions 104 → 106. 1.0 s gave Whisper so much silence that it hallucinated (filtered) closing lines. |
 | V2 | 15 | The whole vocabulary list went into every prompt, and each prompt token is a decoder step on every decode (round 8: the largest latency cost left) | Each decode is prompted with the terms Apple's transcriber heard in its audio, by spelling or by reading (`VocabularySelection`); the whole list without the preview. On ten VIVANT clips with a 30-term list: replay CER 15.3 % without a list, 15.3 % whole list, 15.6 % heard terms (14.7 / 14.5 / 14.4 % without ep07, whose difference is all in a Mongolian scene); names right 30 / 33 / 37 of 58. Median line delay in real time on ep02: 1.31 s without a list, 2.89 s whole list, 1.23 s heard terms. In replay Apple has final text for the whole recording; live it picks from text still being heard, so it may find a few fewer names. `YAP_VOCABULARY_PROMPT=all` brings back the whole list. |
 | R11 | 14 | `listen --input` decoded the whole recording into one array before playing it (≈96 MB for 25 minutes). Found along the way: the read-through check that `transcribe` and now `listen --input` use to catch undecodable packets (R14) kept every decoded chunk until it finished, because nothing drains autoreleased memory on that thread: ≈300 MB for 25 minutes of AAC, roughly 3 GB for the 4-hour recording of R14 | `FileAudioSource` decodes about a second ahead as it plays, and gets the file from `TranscriptionAudioFile.prepare`, so a file AVFoundation can't fully decode goes through ffmpeg to a temporary 16 kHz WAV on disk, as in `transcribe`. Each read is in its own autorelease pool. Measured with `footprint` while playing a 25-minute AAC clip at 10×: 346 MB at 10 s and 101 MB at 80 s before, a steady 9–10 MB after. Cue times on 40 s m4a and MKV clips are unchanged. Without ffmpeg, a format AVFoundation can't open (MKV) now says to install it, instead of failing in the exporter. |
@@ -337,7 +243,8 @@ Recorded so they aren't re-investigated.
     experiments.
   * *The full large-v3 model (`openai_whisper-large-v3`, 32-layer decoder):* replay CER 14.3 %
     against 15.3 % for the turbo default (reading CER 10.5 % vs 11.7 %), but about 4.9 s per decode,
-    so live it fell behind: a median 16.3 s after speech ended. Only worth it for recordings.
+    so live it fell behind: a median 16.3 s after speech ended. yap is for live captioning, so the
+    model was deleted again; `--whisper-model openai_whisper-large-v3` would download it.
   * *Splitting long speech at Apple's sentence ends (L2):* not tried. Only 4 of about 210 lines on
     six clips ended at a split rather than a pause.
   * *Scoring:* `caption_cer.py` now writes numbers in Arabic digits on both sides (9千万ドル and
@@ -420,8 +327,8 @@ Recorded so they aren't re-investigated.
 * **Round 13 — the cues' times don't overlap and don't cover the pauses.** `CueTimeline` gives a
   cue that ends at a Whisper-line boundary the *previous* line's end and a cue that starts there
   the *next* line's start ✓, so no cue is shown over the pause between them ✓. A cue shorter than
-  a second is lengthened to one, never into the next cue ✓ (R13). No longer true across two text
-  lines, since round 16's lead-in ([W2](#w2)).
+  a second is lengthened to one, never into the next cue ✓ (R13). Across two text lines this broke
+  with round 16's lead-in and was restored in round 18 (W2).
 * **Round 13 — the vocabulary prompt keeps whole terms.** The prompt is fitted to Whisper's
   160-token limit by shortening the vocabulary by *terms* ✓, not by cutting one in the middle ✓,
   and the terms left out are named on stderr ✓ (V1).
@@ -453,12 +360,12 @@ Recorded so they aren't re-investigated.
   division by zero, no runaway loop.
 * **Round 17 — releasing the silence-padding timer doesn't crash.** A standalone program that
   resumes a repeating `DispatchSourceTimer` and releases it with its owner — what happens when an
-  `AudioStreamDelegate` is deallocated — runs clean on macOS 26, so [C12](#c12) is a leak.
+  `AudioStreamDelegate` is deallocated — runs clean on macOS 26, so C12 was a leak (fixed in round 18).
 * **Round 17 — the latency is where round 8 left it.** clip1 in real time with
   `--vocabulary seiya.txt`: 31 lines, median 1.16 s after speech ended, worst 1.69 s, every
   speculative decode used (round 8, whole 62-token list: 1.74–1.86 s; without a list: 0.96–1.16 s).
 * **Round 17 — the L9 wait works live.** On ep01 at `--input-speed 2` the three fallbacks came out
-  whole, where replay cut nine into pieces ([R15](#r15)); the difference is replay's, not live's.
+  whole, where replay cut nine into pieces (R15, fixed in round 18).
 
 ---
 
@@ -531,14 +438,12 @@ Recorded so they aren't re-investigated.
   ffmpeg -ss 645 -t 25 -i episode.mkv -c copy short.mkv && yap transcribe -l ja-JP short.mkv
   ```
 
-* Round 17 checks:
+* Round 17–18 checks (the bugs round 17 found, fixed in round 18):
 
   ```bash
-  # W2 — cues that overlap with the round 16 lead-in (5 on ep01, 4 on clip1), none with the old 0.2 s
-  for lead in 0.6 0.2; do
-    YAP_LEAD_IN=$lead yap listen -l ja-JP --engine whisper --vocabulary Tests/video/vivant/vivant.txt \
-        --input Tests/video/vivant/ep01.wav --replay --srt > "lead-$lead.srt"
-  done
+  # W2 — overlapping cues: 0 with the fix (before: 5 on ep01, 67 on the ten clips)
+  yap listen -l ja-JP --engine whisper --vocabulary Tests/video/vivant/vivant.txt \
+      --input Tests/video/vivant/ep01.wav --replay --srt > ep01.srt
   python3 -c '
   import re, sys
   def t(v): h, m, s = v.replace(",", ".").split(":"); return int(h) * 3600 + int(m) * 60 + float(s)
@@ -546,19 +451,15 @@ Recorded so they aren't re-investigated.
       cues = re.findall(r"(\S+) --> (\S+)", open(path).read())
       over = [round((t(b) - t(a2)) * 1000) for (_, b), (a2, _) in zip(cues, cues[1:]) if t(a2) < t(b)]
       print(path, len(cues), "cues,", len(over), "overlapping by ms:", over)
-  ' lead-0.6.srt lead-0.2.srt
+  ' ep01.srt
 
-  # R15 — the fallbacks replay cuts in pieces (9 on ep01), and the whole ones live captioning gives (3)
+  # R15 — Apple's text in place of Whisper's: whole sentences in replay too (4 on ep01; 9 in pieces before)
   YAP_DEBUG_FILTERS=1 yap listen -l ja-JP --engine whisper --input Tests/video/vivant/ep01.wav \
       --replay --srt 2> replay.err > replay.srt && grep "Apple's text used" replay.err
-  YAP_DEBUG_FILTERS=1 yap listen -l ja-JP --engine whisper --input Tests/video/vivant/ep01.wav \
-      --input-speed 2 --srt 2> live.err > live.srt && grep "Apple's text used" live.err
 
-  # V4 — a two-kana reading pulled in by an ordinary word (アリ ← 申し訳ありませんが)
+  # V4 — the terms chosen for each decode: none for 「申し訳ありませんが」 (アリ before)
   YAP_DEBUG_VOCABULARY=1 yap listen -l ja-JP --engine whisper --vocabulary Tests/video/vivant/vivant.txt \
       --input Tests/video/vivant/ep01.wav --replay --srt > /dev/null
 
-  # V3 — how many tokens a list is: python3 harness/tokens/tokens.py
-  # E9 — LLMTranslator.clean("「そうか」") is そうか, and soundsAlike("「そうか」", "そうか") is true:
-  #       two calls from a test in Tests/yapTests/, as the round 17 review made them
+  # V3, E9 and the others — VocabularySelectionTests, LLMTranslatorTests and the rest of swift test
   ```

@@ -71,7 +71,7 @@ struct UtteranceSegmenter {
 
     private func samples(_ seconds: Double) -> Int { Int(sampleRate * seconds) }
 
-    /// Audio kept around speech, so decoding doesn't start or stop exactly on its edges.
+    /// Audio kept after speech, so decoding doesn't stop exactly on its edge (before it: `leadIn`).
     var padding: Int { samples(0.2) }
 
     /// The next step for the pending audio `offset..<end`. `finished` is true once capture has ended.
