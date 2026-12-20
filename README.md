@@ -16,7 +16,7 @@ mkdir -p ~/.config/yap && echo "OPENCODE_API_KEY=oc_sk_…" >> ~/.config/yap/.en
 .build/release/yap listen -l ja-JP --engine whisper --translate zh-Hans --translator llm --correct
 ```
 
-The captions appear in the terminal: what Whisper heard in cyan, a corrected line in green with ✎ when the LLM fixed a word, and the translation under it. Press Ctrl+C to stop. Your terminal app needs Screen Recording permission to capture system audio (System Settings > Privacy & Security > Screen Recording, then restart the terminal), and the first run downloads the Whisper model (about 1.6 GB). Add `--reading` for a hiragana reading of each line. See [Installation](#installation) and [Live captions with LLM translation](#live-captions-with-llm-translation) for details.
+The captions appear in the terminal: what Whisper heard in cyan, a corrected line in green with ✎ when the LLM fixed a word, and the translation under it. Press Ctrl+C to stop. Your terminal app needs permission to record system audio: macOS asks the first time, or allow it under System Audio Recording Only in System Settings > Privacy & Security > Screen & System Audio Recording, then restart the terminal, and the first run downloads the Whisper model (about 1.6 GB). Add `--reading` for a hiragana reading of each line. See [Installation](#installation) and [Live captions with LLM translation](#live-captions-with-llm-translation) for details.
 
 ### Captions in the browser
 
@@ -26,7 +26,7 @@ yap web
 
 This opens http://localhost:8765 and starts captioning what your Mac plays: Japanese with Whisper, misheard words fixed and furigana read by the LLM, and each line translated into Simplified Chinese. Open the settings (⚙ or `S`) to change the languages, the LLM model, the Whisper model, the vocabulary or the text size, or to play a file instead of system audio. **Apply & restart** saves them in `~/.config/yap/web.json` and restarts captioning with them. Caption mode (▭ or `C`) shows only the latest lines, in large type, and ⤓ downloads the transcript.
 
-It needs the same setup as `yap listen`: an OpenCode key in `~/.config/yap/.env` for the LLM features, and Screen Recording permission for the terminal. The page only accepts connections from this Mac. Use `--port` to serve it on another port and `--no-open` to not open the browser.
+It needs the same setup as `yap listen`: an OpenCode key in `~/.config/yap/.env` for the LLM features, and System Audio Recording permission for the terminal. The page only accepts connections from this Mac. Use `--port` to serve it on another port and `--no-open` to not open the browser.
 
 ### Usage
 
@@ -184,10 +184,14 @@ OPTIONS:
   --input-speed <input-speed>
                           With --input, how many times faster than real time to
                           play the file. (default: 1.0)
+  --capture <capture>     How to capture system audio: tap (Core Audio, audio
+                          only) or screen (ScreenCaptureKit). (default: tap)
   -h, --help              Show help information.
 ```
 
-> Screen Recording permission is required. Grant it to your terminal app in System Settings > Privacy & Security > Screen Recording, then restart the terminal.
+> System audio is captured with a Core Audio tap, which needs System Audio Recording permission: macOS asks the first time, or allow your terminal app under System Audio Recording Only in System Settings > Privacy & Security > Screen & System Audio Recording, then restart the terminal. Without it the tap hears only silence, and yap says so if another app is playing sound meanwhile.
+>
+> `--capture screen` captures the sound with ScreenCaptureKit instead, as earlier versions did. It needs Screen Recording permission, and because it records the display, streaming services such as Prime Video, Netflix and Disney+ black out their video while it runs (the sound still plays). The tap records only audio, so their video plays normally.
 
 #### Live captions
 
@@ -300,7 +304,7 @@ With `--engine whisper`, `--reading` shows each final line again in hiragana, fo
 
 #### Testing on a recording
 
-`--input <file>` plays an audio or video file through the same live pipeline in place of system audio, so you can compare settings (engine, model, vocabulary) on the same clip. No Screen Recording permission is needed. It plays in real time, so the captions come out as they would live; `--input-speed 2` plays twice as fast, which leaves Whisper less time per line and can change where lines are split. Formats AVFoundation can't read, such as MKV, are decoded with [ffmpeg](https://ffmpeg.org) (`brew install ffmpeg`).
+`--input <file>` plays an audio or video file through the same live pipeline in place of system audio, so you can compare settings (engine, model, vocabulary) on the same clip. No recording permission is needed. It plays in real time, so the captions come out as they would live; `--input-speed 2` plays twice as fast, which leaves Whisper less time per line and can change where lines are split. Formats AVFoundation can't read, such as MKV, are decoded with [ffmpeg](https://ffmpeg.org) (`brew install ffmpeg`).
 
 Results can still vary a little between runs, as they do live: Apple's live text and where lines are cut depend on timing.
 
@@ -363,10 +367,13 @@ OPTIONS:
                           Speaker label for system audio in timed output
                           formats. (default: System)
   --word-timestamps       Include word-level timestamps in JSON output.
+  --capture <capture>     How to capture system audio: tap (Core Audio, audio
+                          only) or screen (ScreenCaptureKit, which blacks out
+                          streaming video). (default: tap)
   -h, --help              Show help information.
 ```
 
-> Both Screen Recording and Microphone permissions are required. Grant them to your terminal app in System Settings > Privacy & Security.
+> Both System Audio Recording and Microphone permissions are required (Screen Recording instead of System Audio Recording with `--capture screen`). Grant them to your terminal app in System Settings > Privacy & Security.
 
 #### Examples
 

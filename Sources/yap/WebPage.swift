@@ -149,7 +149,7 @@ input[type=range] { width: 100%; }
 <main>
   <div id="transcript">
     <div class="empty" id="empty">Play something with speech on this Mac, and the captions appear here.<br>
-      <span style="font-size:13px">Captions need Screen Recording permission for the terminal that runs <b>yap web</b>.</span></div>
+      <span style="font-size:13px">Captions need System Audio Recording permission for the terminal that runs <b>yap web</b> (Screen Recording if you capture with screen recording).</span></div>
     <div id="sections"></div>
     <div id="live" lang="ja"></div>
   </div>
@@ -259,6 +259,14 @@ input[type=range] { width: 100%; }
     </div>
 
     <h2>Audio</h2>
+    <div class="field">
+      <label for="capture">Capture system audio with</label>
+      <select id="capture" data-key="capture">
+        <option value="tap">Core Audio tap (audio only)</option>
+        <option value="screen">Screen recording (ScreenCaptureKit)</option>
+      </select>
+      <span class="hint">Streaming services such as Prime Video and Netflix black out their video during screen recording.</span>
+    </div>
     <div class="field">
       <label for="input">Play a file instead of system audio</label>
       <input type="text" id="input" data-key="input" placeholder="Leave empty for system audio, or ~/Movies/episode.mkv">

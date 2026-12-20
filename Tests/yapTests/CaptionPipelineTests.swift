@@ -141,6 +141,21 @@ final class RecordingSink: CaptionSink {
         let listen = try Listen.parse(settings.listenArguments())
         #expect(!listen.correct && !listen.reading)
     }
+
+    @Test func captureMethodIsPassedOnUnlessAFileIsPlayed() throws {
+        #expect(try Listen.parse(WebSettings().listenArguments()).capture == .tap)
+        var settings = WebSettings()
+        settings.capture = "screen"
+        #expect(try Listen.parse(settings.listenArguments()).capture == .screen)
+        settings.input = "/dev/null"
+        #expect(!(try settings.listenArguments()).contains("--capture"))
+    }
+
+    /// A settings file saved before the capture setting existed still loads, with the tap.
+    @Test func olderSettingsDefaultToTheTap() throws {
+        let settings = try JSONDecoder().decode(WebSettings.self, from: Data(#"{"engine":"apple"}"#.utf8))
+        #expect(settings.capture == "tap")
+    }
 }
 
 /// Text and subtitle output build, translate and read the same lines (A5/R10).

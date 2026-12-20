@@ -2,7 +2,6 @@ import ArgumentParser
 @preconcurrency import AVFoundation
 import CoreMedia
 @preconcurrency import Noora
-import ScreenCaptureKit
 import Speech
 
 private nonisolated(unsafe) var listenAndDictateSignalWriteFD: Int32 = -1
@@ -45,6 +44,11 @@ struct ListenAndDictate: AsyncParsableCommand {
     @Flag(
         help: "Include word-level timestamps in JSON output."
     ) var wordTimestamps: Bool = false
+
+    @Option(
+        name: .customLong("capture"),
+        help: "How to capture system audio: tap (Core Audio, audio only) or screen (ScreenCaptureKit, which blacks out streaming video)."
+    ) var systemCapture: AudioCapture = .tap
 
     @MainActor mutating func run() async throws {
         try await reserveSpeechAssets(for: locale)
@@ -95,39 +99,14 @@ struct ListenAndDictate: AsyncParsableCommand {
             throw ListenError.noCompatibleAudioFormat
         }
 
-        let content: SCShareableContent
-        do {
-            content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        } catch {
-            throw ListenError.screenRecordingPermissionDenied
-        }
-        guard let display = content.displays.first else {
-            throw ListenError.screenRecordingPermissionDenied
-        }
-
-        let filter = SCContentFilter(display: display, excludingWindows: [])
-        let streamConfig = SCStreamConfiguration()
-        streamConfig.capturesAudio = true
-        streamConfig.sampleRate = Int(sysFormat.sampleRate)
-        streamConfig.channelCount = Int(sysFormat.channelCount)
-        streamConfig.excludesCurrentProcessAudio = true
-        streamConfig.width = 2
-        streamConfig.height = 2
-        streamConfig.minimumFrameInterval = CMTime(value: 1, timescale: 1)
-
-        let streamDelegate = AudioStreamDelegate(
-            targetFormat: sysFormat,
-            inputContinuation: sysInputContinuation
-        )
-
-        let stream = SCStream(filter: filter, configuration: streamConfig, delegate: nil)
-        try stream.addStreamOutput(streamDelegate, type: .audio, sampleHandlerQueue: streamDelegate.queue)
-        do {
-            try await stream.startCapture()
-        } catch {
-            throw ListenError.screenRecordingPermissionDenied
-        }
-        streamDelegate.startSilencePadding()
+        let source = try await makeAudioSource(
+            input: nil,
+            speed: 1,
+            capture: systemCapture,
+            format: sysFormat,
+            notify: CaptureControl.standardError
+        ) { sysInputContinuation.yield(AnalyzerInput(buffer: $0)) }
+        try await source.start(onEnd: {})
 
         try await sysAnalyzer.start(inputSequence: sysInputSequence)
 
@@ -156,7 +135,6 @@ struct ListenAndDictate: AsyncParsableCommand {
         }
 
         // Wait for SIGINT in background, then gracefully shut down both pipelines
-        nonisolated(unsafe) let streamToStop = stream
         nonisolated(unsafe) var savedTermios = originalTermios
         let restoreTerminal = hasTerminal
         Task.detached {
@@ -168,7 +146,7 @@ struct ListenAndDictate: AsyncParsableCommand {
                 tcsetattr(STDIN_FILENO, TCSANOW, &savedTermios)
             }
             capture.stop()
-            try? await streamToStop.stopCapture()
+            await source.stop()
             sysInputContinuation.finish()
             try? await micAnalyzer.finalizeAndFinishThroughEndOfInput()
             try? await sysAnalyzer.finalizeAndFinishThroughEndOfInput()

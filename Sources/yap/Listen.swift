@@ -118,6 +118,13 @@ struct Listen: AsyncParsableCommand {
         help: "With --input, how many times faster than real time to play the file."
     ) var inputSpeed: Double = 1
 
+    @Option(
+        help: ArgumentHelp(
+            "How to capture system audio: tap (Core Audio, audio only) or screen (ScreenCaptureKit).",
+            discussion: "tap needs System Audio Recording permission and leaves streaming video alone. screen needs Screen Recording permission, and streaming services such as Prime Video and Netflix black out their picture while it runs."
+        )
+    ) var capture: AudioCapture = .tap
+
     @Flag(
         help: ArgumentHelp("Write captions as JSON events, one per line, for yap web.", visibility: .hidden)
     ) var eventStream: Bool = false
@@ -207,7 +214,7 @@ struct Listen: AsyncParsableCommand {
             throw ListenError.noCompatibleAudioFormat
         }
 
-        let source = try await makeAudioSource(input: input, speed: inputSpeed, format: targetFormat) {
+        let source = try await makeAudioSource(input: input, speed: inputSpeed, capture: capture, format: targetFormat, notify: control.notify) {
             inputContinuation.yield(AnalyzerInput(buffer: $0))
         }
 
@@ -340,7 +347,8 @@ func installSpeechAssets(for locale: Locale, modules: [any SpeechModule]) async 
 }
 
 /// Creates a ScreenCaptureKit stream that delivers system audio to `delegate`.
-/// Requires Screen Recording permission for the terminal app.
+/// Requires Screen Recording permission for the terminal app. Streaming services black out
+/// protected video while it runs, since it records the display.
 func makeSystemAudioStream(format: AVAudioFormat, delegate: AudioStreamDelegate) async throws -> SCStream {
     let content: SCShareableContent
     do {
@@ -490,44 +498,50 @@ final class AudioStreamDelegate: NSObject, SCStreamOutput, @unchecked Sendable {
             channels: sourceStreamDescription.mChannelsPerFrame
         ) else { return }
 
-        if converter == nil || converter?.inputFormat != sourceFormat {
-            converter = AVAudioConverter(from: sourceFormat, to: targetFormat)
-        }
-
-        guard let converter else { return }
-
         do {
             try sampleBuffer.withAudioBufferList { audioBufferList, _ in
                 guard let sourcePCMBuffer = AVAudioPCMBuffer(
                     pcmFormat: sourceFormat,
                     bufferListNoCopy: audioBufferList.unsafePointer
                 ) else { return }
-
-                let frameCapacity = AVAudioFrameCount(
-                    ceil(Double(sourcePCMBuffer.frameLength) * targetFormat.sampleRate / sourceFormat.sampleRate)
-                )
-                guard let convertedBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: frameCapacity) else { return }
-
-                var error: NSError?
-                nonisolated(unsafe) var consumed = false
-                nonisolated(unsafe) let sourceBuffer = sourcePCMBuffer
-                converter.convert(to: convertedBuffer, error: &error) { _, outStatus in
-                    if consumed {
-                        outStatus.pointee = .noDataNow
-                        return nil
-                    }
-                    consumed = true
-                    outStatus.pointee = .haveData
-                    return sourceBuffer
-                }
-
-                if error == nil, convertedBuffer.frameLength > 0 {
-                    onBuffer(convertedBuffer)
-                    lastInputTime = .now()
-                }
+                deliver(sourcePCMBuffer)
             }
         } catch {
             // Skip malformed audio buffers
+        }
+    }
+
+    /// Converts `sourcePCMBuffer` to the target format and passes it on. On `queue`.
+    func deliver(_ sourcePCMBuffer: AVAudioPCMBuffer) {
+        let sourceFormat = sourcePCMBuffer.format
+        if converter == nil || converter?.inputFormat != sourceFormat {
+            converter = AVAudioConverter(from: sourceFormat, to: targetFormat)
+            // Mix every channel in rather than keeping only the first
+            converter?.downmix = true
+        }
+        guard let converter else { return }
+
+        let frameCapacity = AVAudioFrameCount(
+            ceil(Double(sourcePCMBuffer.frameLength) * targetFormat.sampleRate / sourceFormat.sampleRate)
+        )
+        guard let convertedBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: frameCapacity) else { return }
+
+        var error: NSError?
+        nonisolated(unsafe) var consumed = false
+        nonisolated(unsafe) let sourceBuffer = sourcePCMBuffer
+        converter.convert(to: convertedBuffer, error: &error) { _, outStatus in
+            if consumed {
+                outStatus.pointee = .noDataNow
+                return nil
+            }
+            consumed = true
+            outStatus.pointee = .haveData
+            return sourceBuffer
+        }
+
+        if error == nil, convertedBuffer.frameLength > 0 {
+            onBuffer(convertedBuffer)
+            lastInputTime = .now()
         }
     }
 }
@@ -536,6 +550,8 @@ final class AudioStreamDelegate: NSObject, SCStreamOutput, @unchecked Sendable {
 
 enum ListenError: Swift.Error, LocalizedError {
     case screenRecordingPermissionDenied
+    /// A Core Audio call for the process tap failed while trying to `step`.
+    case audioCaptureFailed(String, status: OSStatus)
     case noCompatibleAudioFormat
     case unreadableVocabulary(String)
     case unreadableInput(String, reason: String)
@@ -548,6 +564,10 @@ enum ListenError: Swift.Error, LocalizedError {
         switch self {
         case .screenRecordingPermissionDenied:
             "Screen Recording permission is required. Grant it to your terminal app in System Settings > Privacy & Security > Screen Recording, then restart the terminal."
+        case let .audioCaptureFailed(step, status):
+            "Couldn't capture system audio: failed to \(step) (Core Audio error \(status)). "
+                + "If macOS asked about recording system audio, allow your terminal app in System Settings > Privacy & Security > Screen & System Audio Recording and restart it. "
+                + "--capture screen captures the sound with ScreenCaptureKit instead."
         case .noCompatibleAudioFormat:
             "No compatible audio format available for speech recognition."
         case let .unreadableVocabulary(path):

@@ -80,6 +80,8 @@ struct WebSettings: Codable, Equatable {
     /// An audio or video file to play instead of capturing system audio, or "".
     var input = ""
     var inputSpeed = 1.0
+    /// How to capture system audio: "tap" or "screen".
+    var capture = "tap"
 
     init() {}
 
@@ -101,6 +103,7 @@ struct WebSettings: Codable, Equatable {
         vocabulary = try c.decodeIfPresent(String.self, forKey: .vocabulary) ?? d.vocabulary
         input = try c.decodeIfPresent(String.self, forKey: .input) ?? d.input
         inputSpeed = try c.decodeIfPresent(Double.self, forKey: .inputSpeed) ?? d.inputSpeed
+        capture = try c.decodeIfPresent(String.self, forKey: .capture) ?? d.capture
     }
 
     static let directory = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/yap")
@@ -142,6 +145,8 @@ struct WebSettings: Codable, Equatable {
         if !input.isEmpty {
             args += ["--input", (input as NSString).expandingTildeInPath]
             if inputSpeed != 1 { args += ["--input-speed", String(inputSpeed)] }
+        } else if capture != AudioCapture.tap.rawValue {
+            args += ["--capture", capture]
         }
         return args
     }

@@ -38,7 +38,7 @@ extension Listen {
         // Start capturing first, so speech during the (possibly long) model load is buffered, not lost
         let audio = PendingAudio()
         let previewInput = PreviewInput()
-        let source = try await makeAudioSource(input: input, speed: inputSpeed, format: targetFormat) { buffer in
+        let source = try await makeAudioSource(input: input, speed: inputSpeed, capture: capture, format: targetFormat, notify: control.notify) { buffer in
             audio.append(buffer)
             previewInput.feed(buffer)
         }

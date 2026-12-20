@@ -12,17 +12,23 @@ protocol LiveAudioSource: AnyObject, Sendable {
     func stop() async
 }
 
-/// The file at `input` played at `speed` times real time, or system audio when `input` is nil.
+/// The file at `input` played at `speed` times real time, or system audio captured as `capture` says
+/// when `input` is nil. `notify` reports capture trouble that isn't an error.
 func makeAudioSource(
     input: String?,
     speed: Double,
+    capture: AudioCapture,
     format: AVAudioFormat,
+    notify: @escaping @Sendable (String) -> Void,
     onBuffer: @escaping @Sendable (AVAudioPCMBuffer) -> Void
 ) async throws -> LiveAudioSource {
     if let input {
         try FileAudioSource(path: input, format: format, speed: speed, onBuffer: onBuffer)
     } else {
-        try await SystemAudioSource(format: format, onBuffer: onBuffer)
+        switch capture {
+        case .tap: try ProcessTapAudioSource(format: format, notify: notify, onBuffer: onBuffer)
+        case .screen: try await SystemAudioSource(format: format, onBuffer: onBuffer)
+        }
     }
 }
 
@@ -41,7 +47,7 @@ func once(_ shutdown: @escaping @Sendable () async -> Void) -> @Sendable () asyn
 
 // MARK: - SystemAudioSource
 
-/// System audio captured with ScreenCaptureKit.
+/// System audio captured with ScreenCaptureKit (`--capture screen`).
 final class SystemAudioSource: LiveAudioSource, @unchecked Sendable {
     private let delegate: AudioStreamDelegate
     private let stream: SCStream
