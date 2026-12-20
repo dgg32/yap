@@ -52,6 +52,9 @@ struct UtteranceSegmenter {
     let sampleRate: Double
     /// How long speech must have been quiet before it's transcribed speculatively.
     let speculateAfter: Double
+    /// Seconds of audio kept before where speech was detected to start. The detector can miss a soft
+    /// start (the 「だ」 of 黙って), and Whisper guesses at a word it hears only the end of.
+    let leadIn: Double
 
     /// End of the last speech that was finalized, to tell when the speaker has gone quiet.
     private(set) var lastSpeechEnd = 0
@@ -60,9 +63,10 @@ struct UtteranceSegmenter {
     /// Speech end and length of the speculative decode in hand, if any.
     private(set) var speculation: (speechEnd: Int, length: Int)?
 
-    init(sampleRate: Double, speculateAfter: Double = 0.2) {
+    init(sampleRate: Double, speculateAfter: Double = 0.2, leadIn: Double = 0.6) {
         self.sampleRate = sampleRate
         self.speculateAfter = speculateAfter
+        self.leadIn = leadIn
     }
 
     private func samples(_ seconds: Double) -> Int { Int(sampleRate * seconds) }
@@ -81,14 +85,14 @@ struct UtteranceSegmenter {
         guard let speechStart = activity.firstSpeech(in: offset..<end).map({ $0 - offset }) else {
             // The current line ends once the speaker has been quiet for a while
             return .silence(
-                dropUpTo: end - samples(0.3),
+                dropUpTo: end - samples(max(0.3, leadIn)),
                 commitUpTo: Double(end) / sampleRate - 0.3,
                 endsLine: end - lastSpeechEnd >= samples(0.8)
             )
         }
-        if speechStart > padding {
+        if speechStart > samples(leadIn) {
             lastDecodedEnd = 0
-            return .trimLeading(dropUpTo: offset + speechStart - padding)
+            return .trimLeading(dropUpTo: offset + speechStart - samples(leadIn))
         }
 
         // A pause ends the utterance before it, even if it fell between two decodes. A short utterance
@@ -103,7 +107,8 @@ struct UtteranceSegmenter {
                 let reuses = speculation.map { $0.speechEnd == pause.lowerBound && $0.length == length } ?? false
                 return finalize(
                     length: length, speechEnd: pause.lowerBound, reuses: reuses,
-                    dropUpTo: pause.upperBound - padding, endsLine: pause.count >= samples(0.8), reason: .pause
+                    // The next utterance starts `leadIn` early, within the pause, even where this decode had that audio
+                    dropUpTo: max(pause.lowerBound, pause.upperBound - samples(leadIn)), endsLine: pause.count >= samples(0.8), reason: .pause
                 )
             }
             searchFrom = pause.upperBound

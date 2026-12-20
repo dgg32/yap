@@ -322,10 +322,12 @@ struct CueTimeline {
 
     /// The time at character `offset`, spread evenly over the Whisper line it's in. At the boundary
     /// between two Whisper lines, a cue's start is when the next one starts and a cue's end is when the
-    /// previous one ends, so no cue is shown over the pause between them.
+    /// previous one ends, so no cue is shown over the pause between them. The same goes for an offset
+    /// on the space put between them.
     func time(atCharacter offset: Double, startingCue: Bool) -> Double {
-        for span in spans where startingCue ? offset < Double(span.characters.upperBound) : offset <= Double(span.characters.upperBound) {
+        for (index, span) in spans.enumerated() where startingCue ? offset < Double(span.characters.upperBound) : offset <= Double(span.characters.upperBound) {
             let lower = Double(span.characters.lowerBound)
+            if !startingCue, offset <= lower, index > 0 { return spans[index - 1].end }
             guard offset > lower, !span.characters.isEmpty else { return span.start }
             return span.start + (span.end - span.start) * (offset - lower) / Double(span.characters.count)
         }

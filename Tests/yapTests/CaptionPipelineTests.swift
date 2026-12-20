@@ -34,13 +34,15 @@ final class RecordingSink: CaptionSink {
         guard case .line(2, "次。") = line.appendFinal("次。", endsLine: true) else { Issue.record(); return }
     }
 
-    /// C9: a space before a word after any non-Japanese letter or punctuation, never next to Japanese.
+    /// C9: a space before a word after any non-Japanese letter or punctuation. Japanese pieces (each
+    /// ends at a pause or a change of speaker) get one unless punctuation marks the break already.
     @Test(arguments: [
         ("Hello", "world", "Hello world"), ("Well…", "Hello", "Well… Hello"), ("Café", "au lait", "Café au lait"),
-        ("2024", "was", "2024 was"), ("はい。", "OK", "はい。OK"), ("OK", "です", "OKです"), ("そう", "ね", "そうね"),
+        ("2024", "was", "2024 was"), ("はい。", "OK", "はい。OK"), ("OK", "です", "OK です"), ("やばすぎ", "大丈夫", "やばすぎ 大丈夫"),
+        ("えっと…", "もう", "えっと…もう"), ("はい", "「次」", "はい「次」"), ("100%", "クビ", "100%クビ"), ("そう ", "ね", "そう ね"),
         ("Hello ", "world", "Hello world"), ("(", "Hello", "(Hello"),
     ])
-    func piecesAreJoinedWithASpaceOnlyBetweenWords(_ first: String, _ second: String, _ joined: String) {
+    func piecesAreJoinedWithASpaceWhereNothingMarksTheBreak(_ first: String, _ second: String, _ joined: String) {
         var line = LineBuilder()
         _ = line.appendFinal(first, endsLine: false)
         guard case .live(let text, _) = line.appendFinal(second, endsLine: false) else { Issue.record(); return }
@@ -71,8 +73,8 @@ final class RecordingSink: CaptionSink {
         #expect(sink.events == [
             "listening",
             "live 今日は|",
-            "line 1 今日は晴れ。",
-            "note 1 reading きょうははれ。 +ruby",
+            "line 1 今日は 晴れ。",
+            "note 1 reading きょうは はれ。 +ruby",
             "notesDone 1",
             "finished",
         ])
@@ -175,7 +177,7 @@ final class RecordingSink: CaptionSink {
         #expect(sink.events == [
             "live |大きな金庫がその中に大金が入ってる",
             "live 大きな金庫が|その中に大金が入ってる",
-            "live 大きな金庫がその中に大金が入ってる|",
+            "live 大きな金庫が その中に大金が入ってる|",
         ])
     }
 
@@ -216,10 +218,10 @@ final class RecordingSink: CaptionSink {
 
     @Test func subtitleCuesAreCutFromTheSameLinesAsText() async {
         let lines = await run(.lines).filter { $0.hasPrefix("line") }
-        #expect(lines == ["line 1 経済格差は広がるばかりで労働者もヤクザも金がない。", "line 2 この町に大泥棒が降り立った。"])
+        #expect(lines == ["line 1 経済格差は広がるばかりで 労働者もヤクザも金がない。", "line 2 この町に 大泥棒が降り立った。"])
         // With room for whole lines, each line is one cue spanning its Whisper lines
         let cues = await run(.cues(maxLength: 40)).filter { $0.hasPrefix("cue") }
-        #expect(cues == ["cue 0.0-4.5 経済格差は広がるばかりで労働者もヤクザも金がない。", "cue 6.0-9.0 この町に大泥棒が降り立った。"])
+        #expect(cues == ["cue 0.0-4.5 経済格差は広がるばかりで 労働者もヤクザも金がない。", "cue 6.0-9.0 この町に 大泥棒が降り立った。"])
     }
 
     @Test func cueTimesFollowTheWhisperLines() async {

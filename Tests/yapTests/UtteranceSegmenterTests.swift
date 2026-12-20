@@ -76,11 +76,26 @@ import Testing
         #expect(segmenter.next(offset: 0, end: 4, finished: false, activity: activity) == .continuing(length: 4))
     }
 
-    @Test func trimsLeadingSilenceToThePadding() {
-        let activity = Timeline("------sss")
-        activity.heard = 9
+    /// 0.6 s is kept before detected speech: the detector can miss a soft start.
+    @Test func trimsLeadingSilenceToTheLeadIn() {
+        let activity = Timeline("----------sss")
+        activity.heard = 13
         var segmenter = UtteranceSegmenter(sampleRate: 10)
-        #expect(segmenter.next(offset: 0, end: 9, finished: false, activity: activity) == .trimLeading(dropUpTo: 4))
+        #expect(segmenter.next(offset: 0, end: 13, finished: false, activity: activity) == .trimLeading(dropUpTo: 4))
+    }
+
+    /// The next utterance starts 0.6 s before its speech was detected, though the audio just finalized
+    /// overlaps it, but never before the pause (「いけません」, then 「黙って」 whose 「だ」 the detector missed).
+    @Test func nextUtteranceStartsBeforeItsDetectedSpeech() {
+        let speech = String(repeating: "s", count: 32)
+        let steps = play(speech + "-----" + "ssssssssss--------", finishing: false)
+        let drops: [Int] = steps.compactMap {
+            guard case let .finalize(_, _, _, _, dropUpTo, _, _, _) = $0 else { return nil }
+            return dropUpTo
+        }
+        // The pause is confirmed at 0.4 s, while still growing: the next utterance starts where it began
+        // (with 0.2 s instead of 0.6 s, it started at 3.4 s, after a soft start)
+        #expect(drops.first == 32)
     }
 
     @Test func silenceKeepsAShortTailAndEndsTheLineAfterAQuietSpell() {
@@ -88,7 +103,7 @@ import Testing
         activity.heard = 10
         var segmenter = UtteranceSegmenter(sampleRate: 10)
         #expect(segmenter.next(offset: 0, end: 10, finished: false, activity: activity)
-            == .silence(dropUpTo: 7, commitUpTo: 0.7, endsLine: true))
+            == .silence(dropUpTo: 4, commitUpTo: 0.7, endsLine: true))
     }
 
     /// A short utterance isn't cut at a 0.5 s pause, so a sentence isn't split into fragments.

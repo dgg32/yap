@@ -307,7 +307,8 @@ extension Listen {
         var segmenter = UtteranceSegmenter(
             sampleRate: sampleRate,
             // For experiments: YAP_SPECULATE_AFTER=0.1 transcribes after 0.1 s of quiet instead of 0.2 s
-            speculateAfter: control.environment["YAP_SPECULATE_AFTER"].flatMap(Double.init) ?? 0.2
+            speculateAfter: control.environment["YAP_SPECULATE_AFTER"].flatMap(Double.init) ?? 0.2,
+            leadIn: control.environment["YAP_LEAD_IN"].flatMap(Double.init) ?? 0.6
         )
         /// The speculative decode `segmenter` holds the position of: final lines for that audio if its
         /// pause is confirmed, and the filter notes to report with them.

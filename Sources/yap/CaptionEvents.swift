@@ -338,13 +338,18 @@ struct LineBuilder {
         return .live(final: open, tentative: "")
     }
 
-    /// Japanese needs no space between the pieces of a line (「。」 then 「次」, or 「です」 then 「OK」), but
-    /// other words do, after a letter, a digit or punctuation such as "…" or "," (BUG.md C9).
+    /// The pieces of a line are Whisper's segments, which end where the speaker paused or another one
+    /// took over. Japanese pieces get a space between them, as Whisper puts within a segment at a pause
+    /// (「やばすぎ 大丈夫ですか」), unless punctuation shows the break already (「。」 then 「次」). Other
+    /// words get one after a letter, a digit or punctuation such as "…" or "," (BUG.md C9).
     static func needsSpace(between last: Character, and first: Character) -> Bool {
+        if last.isWhitespace || first.isWhitespace { return false }
         let isJapanese = { (c: Character) in PreviewText.hasJapanese(String(c)) }
         let opens = [.openPunctuation, .initialPunctuation].contains(last.unicodeScalars.first?.properties.generalCategory)
-        return !isJapanese(last) && !isJapanese(first)
-            && (last.isLetter || last.isNumber || last.isPunctuation && !opens)
+        if isJapanese(last) || isJapanese(first) {
+            return !last.isPunctuation && !first.isPunctuation && !last.isSymbol && !first.isSymbol
+        }
+        return (last.isLetter || last.isNumber || last.isPunctuation && !opens)
             && (first.isLetter || first.isNumber)
     }
 
