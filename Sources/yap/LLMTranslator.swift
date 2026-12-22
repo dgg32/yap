@@ -45,8 +45,6 @@ final class LLMTranslator {
         /// The reading of the line (corrected, if it was), checked against it; nil when not asked for
         /// or when the model's reading didn't fit the line.
         var reading: AlignedReading?
-        /// The line in a few words; "" if the model found nothing to grasp in it, nil when not asked for.
-        var gist: String?
     }
 
     /// How many earlier lines go with each request as context.
@@ -61,7 +59,6 @@ final class LLMTranslator {
     let target: String?
     let corrects: Bool
     let readings: Bool
-    let gists: Bool
     let vocabulary: Vocabulary
     /// Background on the session (`MeetingPrep`).
     let context: String
@@ -78,25 +75,24 @@ final class LLMTranslator {
     private(set) var sessionReadings: [(text: String, reading: String)] = []
 
     /// Whether the reply is JSON with named fields, rather than the bare translation.
-    private var usesJSON: Bool { corrects || readings || gists }
+    private var usesJSON: Bool { corrects || readings }
 
-    init(config: Config, source: Locale, target: String?, corrects: Bool = false, readings: Bool = false, gists: Bool = false,
+    init(config: Config, source: Locale, target: String?, corrects: Bool = false, readings: Bool = false,
          vocabulary: Vocabulary = Vocabulary(), context: String = "") {
         self.config = config
         self.source = source
         self.target = target
         self.corrects = corrects
         self.readings = readings
-        self.gists = gists
         self.context = context
         self.vocabulary = vocabulary
         translates = target != nil
-        systemPrompt = Self.systemPrompt(source: source, target: target, corrects: corrects, readings: readings, gists: gists, vocabulary: vocabulary)
+        systemPrompt = Self.systemPrompt(source: source, target: target, corrects: corrects, readings: readings, vocabulary: vocabulary)
             + MeetingPrep.prompt(context, limit: MeetingPrep.lineLimit)
         chat = LLMChat(config: config, timeout: 20)
     }
 
-    static func systemPrompt(source: Locale, target: String?, corrects: Bool, readings: Bool, gists: Bool = false, vocabulary: Vocabulary) -> String {
+    static func systemPrompt(source: Locale, target: String?, corrects: Bool, readings: Bool, vocabulary: Vocabulary) -> String {
         let english = Locale(identifier: "en")
         let sourceName = english.localizedString(forIdentifier: source.language.minimalIdentifier) ?? source.identifier
         let targetName = target.map { "\(english.localizedString(forIdentifier: $0) ?? $0) (\($0))" } ?? ""
@@ -112,7 +108,7 @@ final class LLMTranslator {
             terms = "\nNames and terms that may come up, with their reading where it is fixed: \(listed.joined(separator: "、"))"
         }
 
-        guard corrects || readings || gists else {
+        guard corrects || readings else {
             return """
             You translate live speech captions from \(sourceName) into \(targetName).
             \(asr) Translate what the speaker most likely said, using the earlier lines for context \
@@ -138,21 +134,6 @@ final class LLMTranslator {
         if translates(target) {
             fields.append(("translation", "...", "the translation of \(line) alone, with no notes or readings."))
         }
-        if gists {
-            fields.append(("gist", "...", """
-            the least a listener needs in order to grasp \(line) at one glance while listening on, in \
-            \(targetName.isEmpty ? "English" : targetName). Notes, not a sentence: at most about 15 Chinese characters or 8 words. \
-            Put **double asterisks** around the one or two things that matter most (a number, date, name, "not", the \
-            thing decided). Use symbols where they are shorter (1/20 → 1/27, 3件, ↑30%). Keep it recognizable in a word \
-            or a mark when it is a proposal, a question, a condition or a doubt, and never lose a negation. \
-            What someone wants or suggests (〜したいと思います, 〜はどうでしょうか) is a proposal, not decided: begin it with \
-            the word for a proposal in the language of the gist (提议： in Chinese, Proposal: in English). Asking \
-            someone to do something (〜していただけますか) is a request, not a proposal: end it with a question mark. Only what \
-            this line says, with a subject from the earlier lines if it can't be understood without. No remarks about \
-            the speaker or the captions, or that a sentence is unfinished. "" when the line has nothing to grasp: \
-            greetings, thanks, fillers, listening sounds, a scrap of a sentence.
-            """))
-        }
         if readings {
             fields.append(("reading", "...", """
             \(line) as it was spoken, in hiragana. Replace only the kanji, together with any digits written \
@@ -166,7 +147,7 @@ final class LLMTranslator {
             typically numbers with counters and dates, words with several readings, and names. Don't change a reading that is right.
             """))
         }
-        let tasks = [corrects ? "correct" : nil, translates(target) ? "translate" : nil, gists ? "condense" : nil, readings ? "read out" : nil]
+        let tasks = [corrects ? "correct" : nil, translates(target) ? "translate" : nil, readings ? "read out" : nil]
             .compactMap { $0 }
         let taskList = tasks.count > 1 ? tasks.dropLast().joined(separator: ", ") + " and " + tasks.last! : tasks[0]
         let into = translates(target) ? " (translating into \(targetName))" : ""
@@ -311,7 +292,6 @@ final class LLMTranslator {
             }
         }
         reply.translation = fields["translation"].map { Self.clean($0) }.flatMap { $0.isEmpty ? nil : $0 }
-        if gists { reply.gist = fields["gist"].map { Self.clean($0) } }
         let line = reply.corrected ?? text
         if readings, readingFits, let reading = fields["reading"].map({ Self.clean($0, keepingQuotesOf: line) }), !reading.isEmpty {
             reply.reading = AlignedReading.checked(reading, of: line, pins: vocabulary.readings)

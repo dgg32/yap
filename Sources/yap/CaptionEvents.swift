@@ -8,8 +8,6 @@ import Foundation
 enum CaptionEvent {
     enum NoteKind: String {
         case correction, reading, translation
-        /// The line in a few words, with **bold** around what matters most; empty if it says nothing.
-        case gist
     }
 
     /// Audio is being transcribed.
@@ -71,7 +69,7 @@ func makeCaptionSink(format: OutputFormat, eventStream: Bool, locale: Locale) ->
 /// - `{"type":"status","state":"listening"}`
 /// - `{"type":"live","final":"…","tentative":"…"}`
 /// - `{"type":"line","id":3,"text":"…"}`
-/// - `{"type":"note","line":3,"kind":"correction|reading|translation|gist","text":"…","ruby":[[…]]}`
+/// - `{"type":"note","line":3,"kind":"correction|reading|translation","text":"…","ruby":[[…]]}`
 /// - `{"type":"notesDone","line":3}`
 final class EventStreamSink: CaptionSink {
     private struct Wire: Encodable {
@@ -188,7 +186,6 @@ final class TerminalSink: CaptionSink {
             case .correction: printNote("✎ \(text)", color: 32)
             case .reading: printNote(text, color: 33)
             case .translation: printNote(text)
-            case .gist: if !text.isEmpty { printNote("▸ \(text)") }
             }
         case let .notesDone(line):
             lineTexts[line] = nil

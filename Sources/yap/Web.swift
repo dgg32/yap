@@ -86,8 +86,6 @@ struct WebSettings: Codable, Equatable {
     var assist = true
     /// Who the reader is (name, role), so the assistant can tell what is addressed to them, or "".
     var about = ""
-    /// Whether the LLM also gives each line in a few words, in the translation's request.
-    var gist = true
     /// Background for the LLM on what will be said (`MeetingPrep`), or "".
     var prep = ""
 
@@ -115,7 +113,6 @@ struct WebSettings: Codable, Equatable {
         // Settings saved before there was an assistant: on only if the lines went to the LLM already
         assist = try c.decodeIfPresent(Bool.self, forKey: .assist) ?? captionsUseLLM
         about = try c.decodeIfPresent(String.self, forKey: .about) ?? d.about
-        gist = try c.decodeIfPresent(Bool.self, forKey: .gist) ?? d.gist
         prep = try c.decodeIfPresent(String.self, forKey: .prep) ?? d.prep
     }
 
@@ -152,7 +149,6 @@ struct WebSettings: Codable, Equatable {
             if !translate.isEmpty { args += ["--translate", translate, "--translator", translator] }
             if correct, isJapanese { args.append("--correct") }
             if reading, isJapanese { args.append("--reading") }
-            if gist, !translate.isEmpty, translator == "llm" { args.append("--gist") }
             if captionsUseLLM, !prep.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 try FileManager.default.createDirectory(at: Self.directory, withIntermediateDirectories: true)
                 try prep.write(to: Self.prepFile, atomically: true, encoding: .utf8)

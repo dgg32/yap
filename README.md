@@ -26,11 +26,10 @@ yap web
 
 This opens http://localhost:8765 and starts captioning what your Mac plays: Japanese with Whisper, misheard words fixed and furigana read by the LLM, and each line translated into Simplified Chinese. Open the settings (⚙ or `S`) to change the languages, the LLM model, the Whisper model, the vocabulary or the text size, or to play a file instead of system audio. **Apply & restart** saves them in `~/.config/yap/web.json` and restarts captioning with them. Caption mode (▭ or `C`) shows only the latest lines, in large type, and ⤓ downloads the transcript.
 
-#### Less to read
+#### Catching up and preparing
 
-Reading fast captions while listening is hard, so with the LLM translator the page can show each line in a few words:
+Reading fast captions while listening is hard. Two buttons help:
 
-- **Gist** (or `G`): each line becomes a short note in the language you translate into, with what matters most in bold (提议：公开日 1/20 → **1/27**). Lines that say nothing, such as greetings and fillers, are hidden. Click a note for the full line and its translation. It comes in the translation's request, which it makes about half a second to a second slower; turn it off with **Gist of each line** in the settings.
 - **I'm lost** (or `L`): sums up the last two minutes in up to three points, and says what is being talked about now. For Japanese, with **Follow the conversation** on.
 - **Prep** (or `P`): before a meeting, paste the agenda, attendees or slide text. The LLM uses it to recognize names and topics: the first 6,000 characters for the summary, 2,000 for each line. **Add its names and terms to the vocabulary** picks out up to 20 for Whisper too; check them, then **Apply & restart**. The text is saved in `~/.config/yap` and sent to OpenCode with the captions.
 

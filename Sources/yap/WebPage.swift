@@ -84,29 +84,14 @@ body.no-trans .trans { display: none; }
 .copy { -webkit-user-select: none; user-select: none; float: right; opacity: 0; font-size: 12px; padding: 2px 8px; margin-top: 6px; }
 .line:hover .copy { opacity: .8; }
 
-/* Gist view: a few words per line. Clicking them shows the line and its translation */
-.gist { display: none; font-size: calc(var(--size) * .85); line-height: 1.45; cursor: pointer; }
-.gist b { color: var(--accent); font-weight: 700; }
-body.gist-view .gist { display: block; }
-body.gist-view .line { padding-top: 7px; padding-bottom: 8px; }
-body.gist-view .line:not(.open) > :not(.gist) { display: none; }
-body.gist-view .line.open { padding-left: 12px; border-left: 3px solid var(--accent); margin-left: -15px; }
-body.gist-view .line.open .orig { font-size: calc(var(--size) * .75); }
-body.gist-view .line.open .trans { font-size: calc(var(--size) * .65); }
-body.gist-view .line.filler:not(.open):not(.asked) { display: none; }
-body.gist-view .line.pending .gist:empty::after { content: "···"; color: var(--faint); letter-spacing: .2em; }
-body.gist-view { --live-lines: 1; }
-body:not(.gists) #gistBtn { display: none; }
-#gistBtn.on { border-color: var(--accent); color: var(--accent); }
-
 #live {
   --live-size: calc(var(--size) * .8);
-  flex: none; height: calc(var(--live-size) * 1.6 * var(--live-lines, 2) + 24px); padding: 12px max(24px, 6vw);
+  flex: none; height: calc(var(--live-size) * 1.6 * 2 + 24px); padding: 12px max(24px, 6vw);
   font-size: var(--live-size); line-height: 1.6; color: var(--muted);
   border-top: 1px solid var(--line); background: var(--panel);
 }
-/* Two lines (one in the gist view), the newest words kept in view as the text grows */
-#live .text { height: calc(var(--live-size) * 1.6 * var(--live-lines, 2)); overflow: hidden; display: flex; flex-direction: column; justify-content: flex-end; }
+/* Two lines, the newest words kept in view as the text grows */
+#live .text { height: calc(var(--live-size) * 1.6 * 2); overflow: hidden; display: flex; flex-direction: column; justify-content: flex-end; }
 #live .final { color: var(--text); opacity: .8; }
 #live:empty::before { content: attr(data-placeholder); color: var(--faint); font-size: 15px; }
 
@@ -166,7 +151,7 @@ body.no-ruby .reply rt { display: none; }
 .line.asked { border-left: 3px solid var(--warn); padding-left: 12px; margin-left: -15px; }
 
 #jump {
-  position: absolute; bottom: calc(var(--size) * .8 * 1.6 * var(--live-lines, 2) + 40px); left: 50%; transform: translateX(-50%);
+  position: absolute; bottom: calc(var(--size) * .8 * 1.6 * 2 + 40px); left: 50%; transform: translateX(-50%);
   display: none; box-shadow: 0 4px 18px rgba(0,0,0,.35);
 }
 #jump.show { display: block; }
@@ -220,7 +205,6 @@ input[type=range] { width: 100%; }
   <div class="actions">
     <button id="toggle" title="Start or stop captioning">Stop</button>
     <button id="lostBtn" title="What was said in the last two minutes (L)">I'm lost</button>
-    <button id="gistBtn" title="A few words per line instead of the full text (G)">Gist</button>
     <button id="prepBtn" title="Meeting prep: agenda, attendees, slide text (P)">Prep</button>
     <button id="assistBtn" class="icon" title="Summary and questions (A)">✦</button>
     <button id="captionMode" class="icon" title="Caption mode: only the latest lines, large (C)">▭</button>
@@ -312,8 +296,6 @@ input[type=range] { width: 100%; }
         <option value="apple">Apple, on-device</option>
       </select>
     </div>
-    <label class="check" data-needs="whisper translate llm"><input type="checkbox" id="gistOn" data-key="gist">
-      <span>Gist of each line<small>Each line in a few words, in the same request as the translation. Shown with the Gist button.</small></span></label>
     <div class="row">
       <div class="field">
         <label for="llmModel">Model</label>
@@ -418,7 +400,7 @@ let session = { id: null, settings: null, el: null, lines: new Map() };
 let running = false;
 
 // ---------- Display preferences (kept in this browser) ----------
-const prefs = Object.assign({ size: 28, ruby: true, trans: true, heard: true, caption: false, assist: true, gist: true },
+const prefs = Object.assign({ size: 28, ruby: true, trans: true, heard: true, caption: false, assist: true },
   JSON.parse(localStorage.getItem("yap.prefs") || "{}"));
 function applyPrefs() {
   document.documentElement.style.setProperty("--size", prefs.size + "px");
@@ -427,8 +409,6 @@ function applyPrefs() {
   document.body.classList.toggle("no-heard", !prefs.heard);
   document.body.classList.toggle("caption", prefs.caption);
   document.body.classList.toggle("assist-open", prefs.assist);
-  document.body.classList.toggle("gist-view", prefs.gist && document.body.classList.contains("gists"));
-  $("gistBtn").classList.toggle("on", prefs.gist);
   if (prefs.caption) document.body.style.removeProperty("--size");
   $("size").value = prefs.size; $("showRuby").checked = prefs.ruby;
   $("showTrans").checked = prefs.trans; $("showHeard").checked = prefs.heard;
@@ -439,7 +419,6 @@ $("showRuby").onchange = (e) => { prefs.ruby = e.target.checked; applyPrefs(); }
 $("showTrans").onchange = (e) => { prefs.trans = e.target.checked; applyPrefs(); };
 $("showHeard").onchange = (e) => { prefs.heard = e.target.checked; applyPrefs(); };
 $("captionMode").onclick = () => { prefs.caption = !prefs.caption; applyPrefs(); scrollToEnd(true); };
-$("gistBtn").onclick = () => { prefs.gist = !prefs.gist; applyPrefs(); markRecent(); scrollToEnd(); };
 $("assistBtn").onclick = () => { prefs.assist = !prefs.assist; applyPrefs(); markAlert(); scrollToEnd(); };
 applyPrefs();
 
@@ -497,9 +476,6 @@ function startSession(ev) {
   $("summary").textContent = summary(ev.settings);
   document.body.classList.toggle("assists", ev.settings.assist && ev.settings.locale.startsWith("ja"));
   $("points").replaceChildren();
-  const s = ev.settings;
-  document.body.classList.toggle("gists", !!(s.gist && s.engine === "whisper" && s.translate && s.translator === "llm"));
-  applyPrefs();
   $("recap").hidden = true;
   renderAssist({ now: "", points: [], asks: [] });
 }
@@ -524,11 +500,8 @@ function addLine(ev) {
   };
   const trans = document.createElement("div");
   trans.className = "trans"; trans.lang = s.translate || "";
-  const gist = document.createElement("div");
-  gist.className = "gist"; gist.lang = s.translate || ""; gist.title = "Click for the full line";
-  gist.onclick = () => el.classList.toggle("open");
-  el.append(gist, copy, orig, trans);
-  const line = { el, orig, trans, gist, heard: ev.text, text: ev.text, translation: "" };
+  el.append(copy, orig, trans);
+  const line = { el, orig, trans, heard: ev.text, text: ev.text, translation: "" };
   session.lines.set(String(ev.id), line);
   session.el.append(el);
   markRecent();
@@ -563,12 +536,6 @@ function applyNote(ev) {
     } else {
       line.orig.title = ev.text;
     }
-  } else if (ev.kind === "gist") {
-    // **bold** around what matters most
-    line.gist.replaceChildren(...ev.text.split("**").map((t, i) => (i % 2 ? node("b", "", t) : t)));
-    line.el.classList.toggle("filler", !ev.text);
-    line.hasGist = true;
-    markRecent();
   } else if (ev.kind === "translation") {
     line.translation = ev.text;
     line.trans.textContent = ev.text;
@@ -576,16 +543,8 @@ function applyNote(ev) {
   scrollToEnd();
 }
 
-// The line has all its notes. Without a gist (the request failed), the gist view shows the translation.
-function notesDone(ev) {
-  const line = session.lines.get(String(ev.line));
-  if (!line) return;
-  line.el.classList.remove("pending");
-  if (!line.hasGist) line.gist.textContent = line.translation || line.text;
-}
-
 function markRecent() {
-  const all = sectionsEl.querySelectorAll(document.body.classList.contains("gist-view") ? ".line:not(.filler)" : ".line");
+  const all = sectionsEl.querySelectorAll(".line");
   document.querySelectorAll(".line.recent").forEach((e) => e.classList.remove("recent"));
   [...all].slice(-2).forEach((e) => e.classList.add("recent"));
 }
@@ -675,7 +634,6 @@ function renderAssist(ev) {
       if (prefs.caption) { prefs.caption = false; applyPrefs(); }
       follow = false;
       $("jump").classList.add("show");
-      session.lines.get(String(a.line))?.el.classList.add("open");
       session.lines.get(String(a.line))?.el.scrollIntoView({ block: "center" });
     };
     done.onclick = () => {
@@ -787,7 +745,7 @@ function connect() {
       case "line": addLine(ev); break;
       case "note": applyNote(ev); break;
       case "assist": renderAssist(ev); break;
-      case "notesDone": notesDone(ev); break;
+      case "notesDone": session.lines.get(String(ev.line))?.el.classList.remove("pending"); break;
     }
   };
   es.onerror = () => {
@@ -820,7 +778,7 @@ function updateForm() {
   const whisper = s.engine === "whisper", ja = s.locale.startsWith("ja");
   document.querySelectorAll("[data-needs]").forEach((el) => {
     const needs = el.dataset.needs.split(" ");
-    const ok = needs.every((n) => (n === "whisper" ? whisper : n === "ja" ? ja : n === "translate" ? !!s.translate : n === "assist" ? s.assist : n === "llm" ? s.translator === "llm" : true));
+    const ok = needs.every((n) => (n === "whisper" ? whisper : n === "ja" ? ja : n === "translate" ? !!s.translate : n === "assist" ? s.assist : true));
     el.classList.toggle("disabled", !ok);
     el.querySelectorAll("input, select").forEach((i) => (i.disabled = !ok));
   });
@@ -916,7 +874,6 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "c") $("captionMode").click();
   if (e.key === "a") $("assistBtn").click();
   if (e.key === "l") $("lostBtn").click();
-  if (e.key === "g") $("gistBtn").click();
   if (e.key === "p") { e.preventDefault(); $("prepBtn").click(); }
 });
 

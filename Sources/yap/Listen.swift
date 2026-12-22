@@ -137,10 +137,6 @@ struct Listen: AsyncParsableCommand {
         help: ArgumentHelp("Write captions as JSON events, one per line, for yap web.", visibility: .hidden)
     ) var eventStream: Bool = false
 
-    @Flag(
-        help: ArgumentHelp("With --translator llm, also give each line in a few words, for yap web.", visibility: .hidden)
-    ) var gist: Bool = false
-
     @Option(
         help: ArgumentHelp("Path to a text file with background for the LLM, such as an agenda, for yap web.", visibility: .hidden)
     ) var context: String?
@@ -161,9 +157,6 @@ struct Listen: AsyncParsableCommand {
         }
         if translator != .apple, translate == nil {
             throw ValidationError("--translator requires --translate.")
-        }
-        if gist, translator != .llm {
-            throw ValidationError("--gist requires --translator llm.")
         }
         if reading, engine != .whisper {
             throw ValidationError("--reading requires --engine whisper.")

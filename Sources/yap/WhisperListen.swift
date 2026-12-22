@@ -65,13 +65,12 @@ extension Listen {
         // delayed the first line by 1–3 s. The LLM's test request doesn't hold anything up at all.
         var translatorSetup: Task<CaptionTranslator?, Never>?
         if translate != nil || correct {
-            let (locale, translate, translator, correct, reading, gist) = (locale, translate, translator, correct, reading, gist)
+            let (locale, translate, translator, correct, reading) = (locale, translate, translator, correct, reading)
             let context = context.flatMap { try? String(contentsOfFile: $0, encoding: .utf8) } ?? ""
             translatorSetup = Task {
                 do {
                     return try await CaptionTranslator.make(
-                        from: locale, to: translate, backend: translator, corrects: correct, readings: reading, gists: gist,
-                        vocabulary: terms, context: context,
+                        from: locale, to: translate, backend: translator, corrects: correct, readings: reading, vocabulary: terms, context: context,
                         environment: control.environment, notify: control.notify
                     )
                 } catch {
