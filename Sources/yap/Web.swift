@@ -82,6 +82,10 @@ struct WebSettings: Codable, Equatable {
     var inputSpeed = 1.0
     /// How to capture system audio: "tap" or "screen".
     var capture = "tap"
+    /// Whether the LLM keeps a summary and points out questions (`ConversationAssistant`), for Japanese.
+    var assist = true
+    /// Who the reader is (name, role), so the assistant can tell what is addressed to them, or "".
+    var about = ""
 
     init() {}
 
@@ -104,6 +108,9 @@ struct WebSettings: Codable, Equatable {
         input = try c.decodeIfPresent(String.self, forKey: .input) ?? d.input
         inputSpeed = try c.decodeIfPresent(Double.self, forKey: .inputSpeed) ?? d.inputSpeed
         capture = try c.decodeIfPresent(String.self, forKey: .capture) ?? d.capture
+        // Settings saved before there was an assistant: on only if the lines went to the LLM already
+        assist = try c.decodeIfPresent(Bool.self, forKey: .assist) ?? captionsUseLLM
+        about = try c.decodeIfPresent(String.self, forKey: .about) ?? d.about
     }
 
     static let directory = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/yap")
@@ -124,7 +131,9 @@ struct WebSettings: Codable, Equatable {
     }
 
     var isJapanese: Bool { Locale(identifier: locale).language.languageCode == .japanese }
-    var usesLLM: Bool { engine == "whisper" && ((!translate.isEmpty && translator == "llm") || (correct && isJapanese)) }
+    /// Whether the assistant runs. It works with either engine.
+    var assists: Bool { assist && isJapanese }
+    var captionsUseLLM: Bool { engine == "whisper" && ((!translate.isEmpty && translator == "llm") || (correct && isJapanese)) }
 
     /// Arguments for `yap listen`, leaving out what the chosen engine and language don't support.
     func listenArguments() throws -> [String] {
@@ -182,6 +191,9 @@ final class CaptionSession {
 
     private(set) var settings: WebSettings
     private var run: Run?
+    private var assistant: ConversationAssistant?
+    /// The assistant's latest summary and questions, as JSON. Each one replaces the one before.
+    private var assist: String?
     private var sessionID = ""
     /// The current session's events, as JSON, except the transient `live` ones.
     private var history: [String] = []
@@ -229,6 +241,7 @@ final class CaptionSession {
         clients[ObjectIdentifier(connection)] = connection
         var replay = [sessionEvent()] + logs.suffix(20) + history
         replay.append(json(state))
+        if let assist { replay.append(assist) }
         if let live { replay.append(live) }
         send(replay, to: connection)
     }
@@ -285,6 +298,9 @@ final class CaptionSession {
         sessionID = UUID().uuidString
         history = []
         live = nil
+        assistant?.cancel()
+        assistant = nil
+        assist = nil
         broadcast(sessionEvent())
 
         let arguments: [String]
@@ -316,6 +332,7 @@ final class CaptionSession {
             },
             environment: ProcessInfo.processInfo.environment.merging(settings.environment) { _, new in new }
         )
+        startAssistant(environment: control.environment, session: id)
         run.task = Task { [weak self] in
             var failure: Error?
             do {
@@ -325,11 +342,32 @@ final class CaptionSession {
             }
             run.done = true
             self?.ended(run, error: failure)
+            // Sum up the last lines too, without holding up a restart
+            if self?.sessionID == id { self?.assistant?.finish() }
         }
         self.run = run
         let input = settings.input.trimmingCharacters(in: .whitespaces)
         setState("starting", settings.engine == "whisper" ? "Loading Whisper…" : "Starting…")
         if !input.isEmpty { log("Playing \(input) instead of system audio.") }
+    }
+
+    private func startAssistant(environment: [String: String], session id: String) {
+        guard settings.assists else { return }
+        do {
+            assistant = ConversationAssistant(
+                config: try LLMTranslator.Config.load(environment: environment),
+                language: settings.translate.isEmpty || settings.translate == "ja" ? "en" : settings.translate,
+                about: settings.about, vocabulary: Vocabulary(parsing: settings.vocabulary),
+                notify: { [weak self] in self?.log($0) },
+                update: { [weak self] state in
+                    guard let self, id == sessionID, let json = state.json else { return }
+                    assist = json
+                    broadcast(json)
+                }
+            )
+        } catch {
+            log("The summary and question hints are off: they need OPENCODE_API_KEY in ~/.config/yap/.env.")
+        }
     }
 
     private func terminate() async {
@@ -369,6 +407,7 @@ final class CaptionSession {
     private func receive(_ event: CaptionEvent, session id: String) {
         // Events of a session that's been replaced (it was stopping as the next one started)
         guard id == sessionID else { return }
+        assistant?.handle(event)
         switch event {
         case .listening:
             setState("listening", settings.input.isEmpty ? "Listening to system audio." : "Playing the file.")

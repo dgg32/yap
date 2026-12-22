@@ -52,7 +52,7 @@ final class LLMTranslator {
     /// How many of the session's fixes and readings go with each request (the most recent).
     static let sessionMemory = 30
     /// How many vocabulary terms go into the system prompt.
-    static let vocabularyLimit = 200
+    nonisolated static let vocabularyLimit = 200
 
     let config: Config
     let source: Locale
@@ -62,9 +62,7 @@ final class LLMTranslator {
     let vocabulary: Vocabulary
     private let translates: Bool
     let systemPrompt: String
-    /// OpenCode Go routes requests by session and refuses ones without it.
-    private let sessionID = UUID().uuidString
-    private let urlSession: URLSession
+    private let chat: LLMChat
     /// Earlier lines (corrected, when correcting) and their translations.
     private(set) var history: [(source: String, translation: String?)] = []
     /// Words fixed earlier in the session (heard → meant), most recent last. Like jp-reader's 前出,
@@ -86,9 +84,7 @@ final class LLMTranslator {
         self.vocabulary = vocabulary
         translates = target != nil
         systemPrompt = Self.systemPrompt(source: source, target: target, corrects: corrects, readings: readings, vocabulary: vocabulary)
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 20
-        urlSession = URLSession(configuration: configuration)
+        chat = LLMChat(config: config, timeout: 20)
     }
 
     static func systemPrompt(source: Locale, target: String?, corrects: Bool, readings: Bool, vocabulary: Vocabulary) -> String {
@@ -249,37 +245,10 @@ final class LLMTranslator {
     }
 
     private func request(_ text: String, otherHearing: String) async throws -> Reply {
-        var body: [String: Any] = [
-            "model": config.model,
-            "stream": false,
-            "temperature": usesJSON ? 0 : 0.3,
-            "messages": [
-                ["role": "system", "content": systemPrompt],
-                ["role": "user", "content": userMessage(for: text, otherHearing: otherHearing)],
-            ],
-        ]
-        if usesJSON {
-            body["response_format"] = ["type": "json_object"]
-        }
-        if config.reasoningEffort != "default" {
-            body["reasoning_effort"] = config.reasoningEffort
-        }
-
-        var request = URLRequest(url: config.baseURL.appendingPathComponent("chat/completions"))
-        request.httpMethod = "POST"
-        request.setValue("Bearer \(config.apiKey)", forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("yap", forHTTPHeaderField: "User-Agent")
-        request.setValue(sessionID, forHTTPHeaderField: "x-opencode-session")
-        request.httpBody = try JSONSerialization.data(withJSONObject: body)
-
-        let (data, response) = try await urlSession.data(for: request)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        guard status == 200 else {
-            let detail = String(decoding: data.prefix(300), as: UTF8.self)
-            throw CaptionTranslatorError.llmRequest("HTTP \(status) from \(config.model): \(detail)")
-        }
-        let content = try JSONDecoder().decode(ChatReply.self, from: data).choices.first?.message.content ?? ""
+        let content = try await chat.reply(
+            system: systemPrompt, user: userMessage(for: text, otherHearing: otherHearing),
+            json: usesJSON, temperature: usesJSON ? 0 : 0.3
+        )
         return try reply(from: content, for: text, otherHearing: otherHearing)
     }
 
@@ -377,15 +346,9 @@ final class LLMTranslator {
         return !other.isEmpty && other != letters(text)
     }
 
-    /// The string fields of the JSON object in `reply`, which may be wrapped in a code fence or a
-    /// reasoning block.
+    /// The string fields of the JSON object in `reply`.
     nonisolated static func jsonObject(in reply: String) -> [String: String]? {
-        var text = reply
-        if let end = text.range(of: "</think>") { text = String(text[end.upperBound...]) }
-        guard let open = text.firstIndex(of: "{"), let close = text.lastIndex(of: "}"), open < close,
-              let object = try? JSONSerialization.jsonObject(with: Data(text[open...close].utf8)) as? [String: Any]
-        else { return nil }
-        return object.compactMapValues { $0 as? String }
+        LLMChat.jsonObject(in: reply)?.compactMapValues { $0 as? String }
     }
 
     /// Whether `corrected` reads the same as `heard`: a correction may swap the kanji of a misheard
@@ -418,6 +381,66 @@ final class LLMTranslator {
             if !inner.contains(open), !inner.contains(close) { text = String(inner) }
         }
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+// MARK: - LLMChat
+
+/// Sends chat requests to the OpenAI-compatible API in `config`.
+struct LLMChat {
+    let config: LLMTranslator.Config
+    /// OpenCode Go routes requests by session and refuses ones without it.
+    private let sessionID = UUID().uuidString
+    private let urlSession: URLSession
+
+    init(config: LLMTranslator.Config, timeout: TimeInterval) {
+        self.config = config
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = timeout
+        urlSession = URLSession(configuration: configuration)
+    }
+
+    /// The model's answer to `user`. With `json`, the model is held to a JSON object.
+    func reply(system: String, user: String, json: Bool, temperature: Double) async throws -> String {
+        var body: [String: Any] = [
+            "model": config.model,
+            "stream": false,
+            "temperature": temperature,
+            "messages": [
+                ["role": "system", "content": system],
+                ["role": "user", "content": user],
+            ],
+        ]
+        if json {
+            body["response_format"] = ["type": "json_object"]
+        }
+        if config.reasoningEffort != "default" {
+            body["reasoning_effort"] = config.reasoningEffort
+        }
+
+        var request = URLRequest(url: config.baseURL.appendingPathComponent("chat/completions"))
+        request.httpMethod = "POST"
+        request.setValue("Bearer \(config.apiKey)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("yap", forHTTPHeaderField: "User-Agent")
+        request.setValue(sessionID, forHTTPHeaderField: "x-opencode-session")
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+
+        let (data, response) = try await urlSession.data(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard status == 200 else {
+            let detail = String(decoding: data.prefix(300), as: UTF8.self)
+            throw CaptionTranslatorError.llmRequest("HTTP \(status) from \(config.model): \(detail)")
+        }
+        return try JSONDecoder().decode(ChatReply.self, from: data).choices.first?.message.content ?? ""
+    }
+
+    /// The JSON object in `reply`, which may be wrapped in a code fence or a reasoning block.
+    static func jsonObject(in reply: String) -> [String: Any]? {
+        var text = reply
+        if let end = text.range(of: "</think>") { text = String(text[end.upperBound...]) }
+        guard let open = text.firstIndex(of: "{"), let close = text.lastIndex(of: "}"), open < close else { return nil }
+        return try? JSONSerialization.jsonObject(with: Data(text[open...close].utf8)) as? [String: Any]
     }
 
     private struct ChatReply: Decodable {

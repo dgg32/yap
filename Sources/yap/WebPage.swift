@@ -46,7 +46,7 @@ header {
   border-bottom: 1px solid var(--line); background: var(--panel);
 }
 header h1 { font-size: 16px; margin: 0; font-weight: 700; letter-spacing: .02em; }
-.status { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; color: var(--muted); }
+.status { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; overflow: hidden; color: var(--muted); }
 .status .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--faint); flex: none; }
 .status[data-state="listening"] .dot { background: var(--good); animation: pulse 1.6s infinite; }
 .status[data-state="starting"] .dot { background: var(--warn); animation: pulse .8s infinite; }
@@ -99,6 +99,49 @@ body.caption #transcript { display: flex; flex-direction: column; justify-conten
 body.caption .line:not(.recent), body.caption .session-head { display: none; }
 body.caption { --size: 40px; }
 
+/* The assistant: what's being talked about, what needs an answer, and the summary */
+#assist {
+  width: 380px; flex: none; border-left: 1px solid var(--line); background: var(--panel);
+  display: none; flex-direction: column; min-height: 0;
+}
+body.assists.assist-open #assist { display: flex; }
+body:not(.assists) #assistBtn { display: none; }
+#assistBtn.alert { border-color: var(--warn); color: var(--warn); }
+#assist h2 { font-size: 13px; color: var(--muted); margin: 20px 0 8px; font-weight: 600; }
+#assist .now { font-size: 17px; line-height: 1.5; }
+/* The summary scrolls by itself, so the text being read stays put when a question comes in above it */
+#asks { flex: none; max-height: 55%; overflow-y: auto; padding: 0 18px; }
+#asks:not(:empty) { padding-top: 18px; border-bottom: 1px solid var(--line); }
+#nowBox { flex: none; padding: 0 18px 12px; border-bottom: 1px solid var(--line); }
+#sofar { flex: none; display: flex; align-items: center; gap: 8px; padding: 10px 18px 6px; }
+#assist #sofar h2 { flex: 1; margin: 0; }
+#sofar button { font-size: 12px; padding: 2px 8px; }
+#points { flex: 1; overflow-y: auto; min-height: 0; padding: 0 18px 18px; overflow-anchor: none; }
+.point { position: relative; padding: 6px 0 6px 14px; color: var(--muted); }
+.point time { font-size: 11px; color: var(--faint); margin-right: 6px; }
+.point .was { font-size: 12px; text-decoration: line-through; }
+.point:not(.unread) .was { display: none; }
+.point.unread { color: var(--text); cursor: pointer; }
+.point.unread::before {
+  content: ""; position: absolute; left: 0; top: 14px; width: 7px; height: 7px; border-radius: 50%; background: var(--accent);
+}
+.point .tag { font-size: 11px; color: var(--fix); margin-right: 6px; }
+#assist .waiting { color: var(--muted); font-size: 13px; }
+.ask {
+  border: 1px solid color-mix(in srgb, var(--warn) 55%, transparent); border-radius: 10px;
+  background: color-mix(in srgb, var(--warn) 10%, transparent); padding: 10px 12px; margin-bottom: 12px;
+}
+.ask .top { display: flex; align-items: center; gap: 8px; font-size: 12px; font-weight: 600; color: var(--warn); }
+.ask .top span { flex: 1; }
+.ask .top button { font-size: 12px; font-weight: 400; padding: 2px 8px; color: var(--text); }
+.ask .what { font-size: 16px; font-weight: 600; margin: 6px 0 2px; }
+.reply { border-top: 1px solid var(--line); padding-top: 6px; margin-top: 8px; }
+.reply .say { font-size: 18px; line-height: 1.9; }
+.reply rt { font-size: .55em; color: var(--ruby); }
+body.no-ruby .reply rt { display: none; }
+.reply .meaning { font-size: 13px; color: var(--muted); }
+.line.asked { border-left: 3px solid var(--warn); padding-left: 12px; margin-left: -15px; }
+
 #jump {
   position: absolute; bottom: calc(var(--size) * .8 * 1.6 * 2 + 40px); left: 50%; transform: translateX(-50%);
   display: none; box-shadow: 0 4px 18px rgba(0,0,0,.35);
@@ -137,6 +180,9 @@ input[type=range] { width: 100%; }
 @media (max-width: 820px) {
   aside { position: fixed; inset: 53px 0 0 auto; width: min(380px, 100vw); z-index: 5; }
   #transcript, #live { padding-left: 16px; padding-right: 16px; }
+  main { flex-direction: column; }
+  #stage { min-height: 0; }
+  #assist { order: -1; width: auto; height: 45vh; border-left: 0; border-bottom: 1px solid var(--line); }
 }
 </style>
 </head>
@@ -150,6 +196,7 @@ input[type=range] { width: 100%; }
   </div>
   <div class="actions">
     <button id="toggle" title="Start or stop captioning">Stop</button>
+    <button id="assistBtn" class="icon" title="Summary and questions (A)">✦</button>
     <button id="captionMode" class="icon" title="Caption mode: only the latest lines, large (C)">▭</button>
     <button id="exportBtn" class="icon" title="Download the transcript">⤓</button>
     <button id="settingsBtn" class="icon" title="Settings (S)">⚙</button>
@@ -164,6 +211,16 @@ input[type=range] { width: 100%; }
   </div>
   <div id="live" lang="ja" data-placeholder=""></div>
   <button id="jump">↓ Latest</button>
+  </div>
+  <div id="assist">
+    <div id="asks" aria-live="polite"></div>
+    <div id="nowBox"><h2>Now</h2><div class="now" id="now"></div></div>
+    <div id="sofar">
+      <h2>So far (oldest first)</h2>
+      <button id="toNew" title="Go to the first new point" hidden></button>
+      <button id="readAll" title="Mark every point as read" hidden>All read</button>
+    </div>
+    <div id="points"></div>
   </div>
   <aside>
     <div id="keyWarning" class="banner warn" hidden>
@@ -236,6 +293,15 @@ input[type=range] { width: 100%; }
       </div>
     </div>
     <span class="hint" style="margin-top:-6px">gpt-6-luna reads names and context best; glm-5.3-flash answers sooner. More reasoning is slower.</span>
+
+    <h2>Summary and questions</h2>
+    <label class="check" data-needs="ja"><input type="checkbox" id="assistOn" data-key="assist">
+      <span>Follow the conversation<small>The LLM keeps a summary in the language you translate into, and points out questions with replies you could give. Sends the captions to OpenCode in extra requests.</small></span></label>
+    <div class="field" data-needs="ja assist">
+      <label for="about">About you</label>
+      <input type="text" id="about" data-key="about" placeholder="e.g. 田中 (Tanaka), backend engineer">
+      <span class="hint">Optional. Helps tell which questions are for you.</span>
+    </div>
 
     <h2>Recognition</h2>
     <div class="field">
@@ -312,7 +378,7 @@ let session = { id: null, settings: null, el: null, lines: new Map() };
 let running = false;
 
 // ---------- Display preferences (kept in this browser) ----------
-const prefs = Object.assign({ size: 28, ruby: true, trans: true, heard: true, caption: false },
+const prefs = Object.assign({ size: 28, ruby: true, trans: true, heard: true, caption: false, assist: true },
   JSON.parse(localStorage.getItem("yap.prefs") || "{}"));
 function applyPrefs() {
   document.documentElement.style.setProperty("--size", prefs.size + "px");
@@ -320,6 +386,7 @@ function applyPrefs() {
   document.body.classList.toggle("no-trans", !prefs.trans);
   document.body.classList.toggle("no-heard", !prefs.heard);
   document.body.classList.toggle("caption", prefs.caption);
+  document.body.classList.toggle("assist-open", prefs.assist);
   if (prefs.caption) document.body.style.removeProperty("--size");
   $("size").value = prefs.size; $("showRuby").checked = prefs.ruby;
   $("showTrans").checked = prefs.trans; $("showHeard").checked = prefs.heard;
@@ -330,6 +397,7 @@ $("showRuby").onchange = (e) => { prefs.ruby = e.target.checked; applyPrefs(); }
 $("showTrans").onchange = (e) => { prefs.trans = e.target.checked; applyPrefs(); };
 $("showHeard").onchange = (e) => { prefs.heard = e.target.checked; applyPrefs(); };
 $("captionMode").onclick = () => { prefs.caption = !prefs.caption; applyPrefs(); scrollToEnd(true); };
+$("assistBtn").onclick = () => { prefs.assist = !prefs.assist; applyPrefs(); markAlert(); scrollToEnd(); };
 applyPrefs();
 
 // ---------- Scrolling ----------
@@ -384,6 +452,9 @@ function startSession(ev) {
   liveEl.lang = ev.settings.locale;
   liveEl.replaceChildren();
   $("summary").textContent = summary(ev.settings);
+  document.body.classList.toggle("assists", ev.settings.assist && ev.settings.locale.startsWith("ja"));
+  $("points").replaceChildren();
+  renderAssist({ now: "", points: [], asks: [] });
 }
 
 function expectsNotes(s) {
@@ -415,6 +486,17 @@ function addLine(ev) {
   scrollToEnd();
 }
 
+function rubyNodes(pieces) {
+  return pieces.map(([text, reading]) => {
+    if (!reading) return document.createTextNode(text);
+    const r = document.createElement("ruby");
+    const rt = document.createElement("rt");
+    rt.textContent = reading;
+    r.append(text, rt);
+    return r;
+  });
+}
+
 function applyNote(ev) {
   const line = session.lines.get(String(ev.line));
   if (!line) return;
@@ -427,14 +509,7 @@ function applyNote(ev) {
     line.orig.after(heard);
   } else if (ev.kind === "reading") {
     if (ev.ruby) {
-      line.orig.replaceChildren(...ev.ruby.map(([text, reading]) => {
-        if (!reading) return document.createTextNode(text);
-        const r = document.createElement("ruby");
-        const rt = document.createElement("rt");
-        rt.textContent = reading;
-        r.append(text, rt);
-        return r;
-      }));
+      line.orig.replaceChildren(...rubyNodes(ev.ruby));
     } else {
       line.orig.title = ev.text;
     }
@@ -463,6 +538,116 @@ function renderLive(ev) {
   text.append(words);
   liveEl.replaceChildren(text);
   $("empty").hidden = true;
+}
+
+// ---------- Summary and questions ----------
+// Every event carries the whole state, so the panel is drawn from the latest one. Questions the reader
+// has dealt with are remembered here, since the server can't hear the reader's answer.
+const handled = new Set(JSON.parse(sessionStorage.getItem("yap.handled") || "[]"));
+let assistState = { now: "", points: [], asks: [] };
+const node = (tag, className, text) => {
+  const e = document.createElement(tag);
+  if (className) e.className = className;
+  if (text) e.textContent = text;
+  return e;
+};
+const openAsks = () => assistState.asks.filter((a) => !handled.has(session.id + ":" + a.line));
+
+function renderAssist(ev) {
+  assistState = ev;
+  session.el.assist = ev;
+  const lang = session.settings.translate || "en";
+  const asks = openAsks();
+  // Where the first point in view is now, to put it back there once everything is drawn
+  const pane = $("points"), paneTop = pane.getBoundingClientRect().top;
+  const anchor = [...pane.children].find((p) => p.getBoundingClientRect().bottom > paneTop);
+  const anchorTop = anchor?.getBoundingClientRect().top;
+  // Newest first, where the reader looks
+  const cards = [...asks].reverse().map((a) => {
+    const card = node("div", "ask");
+    const top = node("div", "top");
+    const show = node("button", "", "Show line"), done = node("button", "", "Done");
+    show.onclick = () => {
+      if (prefs.caption) { prefs.caption = false; applyPrefs(); }
+      follow = false;
+      $("jump").classList.add("show");
+      session.lines.get(String(a.line))?.el.scrollIntoView({ block: "center" });
+    };
+    done.onclick = () => {
+      handled.add(session.id + ":" + a.line);
+      sessionStorage.setItem("yap.handled", JSON.stringify([...handled].slice(-200)));
+      renderAssist(assistState);
+    };
+    top.append(node("span", "", a.kind === "request" ? "Request" : "Question"), show, done);
+    const what = node("div", "what", a.text); what.lang = lang;
+    card.append(top, what, ...a.replies.map((r) => {
+      const reply = node("div", "reply");
+      const say = node("div", "say"); say.lang = "ja";
+      say.append(...(r.ruby ? rubyNodes(r.ruby) : [r.text]));
+      const meaning = node("div", "meaning", r.meaning); meaning.lang = lang;
+      reply.append(say, meaning);
+      return reply;
+    }));
+    return card;
+  });
+  $("asks").replaceChildren(...cards);
+
+  $("nowBox").hidden = !ev.now;
+  $("now").textContent = ev.now; $("now").lang = lang;
+  renderPoints(ev.points, lang);
+  if (anchor?.isConnected) pane.scrollTop += anchor.getBoundingClientRect().top - anchorTop;
+
+  const lines = new Set(asks.map((a) => String(a.line)));
+  session.lines.forEach((line, id) => line.el.classList.toggle("asked", lines.has(id)));
+  markAlert();
+}
+// Points are only added or, rarely, corrected, so each keeps its element and its place. A point is new
+// until the reader clicks it or one after it, and new again if it's corrected.
+const readPoints = new Set(JSON.parse(sessionStorage.getItem("yap.read") || "[]"));
+const pointKey = (p) => session.id + ":" + p.id + ":" + p.edits;
+function renderPoints(points, lang) {
+  const pane = $("points");
+  if (!points.length) {
+    pane.replaceChildren(node("div", "waiting", "The summary appears here after the first few lines, and questions as they are asked."));
+  } else {
+    pane.querySelector(".waiting")?.remove();
+  }
+  points.forEach((p, i) => {
+    let el = pane.children[i];
+    if (!el) { el = node("div"); el.lang = lang; pane.append(el); }
+    if (el.dataset.key !== pointKey(p)) {
+      el.dataset.key = pointKey(p);
+      const time = node("time", "", new Date(p.time * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }));
+      el.replaceChildren(time);
+      if (p.edits) el.append(node("span", "tag", "✎ corrected"));
+      el.append(p.text);
+      if (p.was) el.append(node("div", "was", p.was));
+    }
+    const unread = !readPoints.has(pointKey(p));
+    el.className = "point" + (unread ? " unread" : "");
+    el.title = unread ? "Click: read up to here" : "";
+    el.onclick = unread ? () => markRead(i) : null;
+  });
+  const count = pane.querySelectorAll(".unread").length;
+  $("toNew").hidden = $("readAll").hidden = !count;
+  $("toNew").textContent = count + " new";
+}
+function markRead(last) {
+  assistState.points.slice(0, last + 1).forEach((p) => readPoints.add(pointKey(p)));
+  sessionStorage.setItem("yap.read", JSON.stringify([...readPoints].slice(-2000)));
+  renderPoints(assistState.points, session.settings.translate || "en");
+}
+$("readAll").onclick = () => markRead(assistState.points.length - 1);
+$("toNew").onclick = () => {
+  const pane = $("points"), first = pane.querySelector(".unread");
+  if (first) pane.scrollTop += first.getBoundingClientRect().top - pane.getBoundingClientRect().top;
+};
+
+// An open question shows in the tab's title, and on the button while the panel is closed
+function markAlert() {
+  const asked = openAsks().length > 0;
+  $("assistBtn").classList.toggle("alert", asked && !prefs.assist);
+  document.title = (asked ? "❓ " : "") + "yap · live captions";
 }
 
 // ---------- Status ----------
@@ -496,6 +681,7 @@ function connect() {
       case "live": renderLive(ev); break;
       case "line": addLine(ev); break;
       case "note": applyNote(ev); break;
+      case "assist": renderAssist(ev); break;
       case "notesDone": session.lines.get(String(ev.line))?.el.classList.remove("pending"); break;
     }
   };
@@ -529,12 +715,12 @@ function updateForm() {
   const whisper = s.engine === "whisper", ja = s.locale.startsWith("ja");
   document.querySelectorAll("[data-needs]").forEach((el) => {
     const needs = el.dataset.needs.split(" ");
-    const ok = needs.every((n) => (n === "whisper" ? whisper : n === "ja" ? ja : n === "translate" ? !!s.translate : true));
+    const ok = needs.every((n) => (n === "whisper" ? whisper : n === "ja" ? ja : n === "translate" ? !!s.translate : n === "assist" ? s.assist : true));
     el.classList.toggle("disabled", !ok);
     el.querySelectorAll("input, select").forEach((i) => (i.disabled = !ok));
   });
   $("translate").disabled = !whisper;
-  const usesLLM = whisper && ((s.translate && s.translator === "llm") || (ja && s.correct));
+  const usesLLM = (whisper && ((s.translate && s.translator === "llm") || (ja && s.correct))) || (ja && s.assist);
   $("llmModel").disabled = $("reasoningEffort").disabled = !usesLLM;
   $("keyWarning").hidden = server.hasLLMKey || !usesLLM;
   $("dirty").hidden = sameAsServer(s);
@@ -565,7 +751,7 @@ $("applyBtn").onclick = async () => {
     $("applyBtn").disabled = false;
   }
 };
-$("defaultsBtn").onclick = () => fillForm({ ...server.defaults, vocabulary: $("vocabulary").value, input: "" });
+$("defaultsBtn").onclick = () => fillForm({ ...server.defaults, vocabulary: $("vocabulary").value, about: $("about").value, input: "" });
 $("settingsBtn").onclick = () => document.body.classList.toggle("settings-open");
 $("toggle").onclick = () => fetch(running ? "/api/stop" : "/api/start", { method: "POST", headers: { "Content-Type": "application/json" } });
 
@@ -574,6 +760,7 @@ $("exportBtn").onclick = () => {
   const lines = [];
   sectionsEl.querySelectorAll("section").forEach((sec) => {
     lines.push("## " + (sec.querySelector(".session-head")?.textContent || ""));
+    if (sec.assist?.points.length) lines.push(...sec.assist.points.map((p) => "- " + p.text), "");
     sec.querySelectorAll(".line").forEach((el) => {
       const orig = el.querySelector(".orig");
       const plain = [...orig.childNodes].map((n) => (n.nodeName === "RUBY" ? n.firstChild.textContent : n.textContent)).join("");
@@ -594,6 +781,7 @@ document.addEventListener("keydown", (e) => {
   if (e.target.matches("input, textarea, select") || e.metaKey || e.ctrlKey) return;
   if (e.key === "s") $("settingsBtn").click();
   if (e.key === "c") $("captionMode").click();
+  if (e.key === "a") $("assistBtn").click();
 });
 
 loadSettings().then(connect);

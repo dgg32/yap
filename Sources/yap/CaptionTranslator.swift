@@ -169,7 +169,7 @@ enum CaptionTranslatorError: Swift.Error, LocalizedError {
         case .missingAPIKey:
             "--translator llm and --correct need OPENCODE_API_KEY, in the environment or in a .env file in the current directory or ~/.config/yap/."
         case let .llmRequest(detail):
-            "The LLM translator isn't working: \(detail)"
+            "The LLM isn't working: \(detail)"
         }
     }
 

@@ -26,6 +26,19 @@ yap web
 
 This opens http://localhost:8765 and starts captioning what your Mac plays: Japanese with Whisper, misheard words fixed and furigana read by the LLM, and each line translated into Simplified Chinese. Open the settings (⚙ or `S`) to change the languages, the LLM model, the Whisper model, the vocabulary or the text size, or to play a file instead of system audio. **Apply & restart** saves them in `~/.config/yap/web.json` and restarts captioning with them. Caption mode (▭ or `C`) shows only the latest lines, in large type, and ⤓ downloads the transcript.
 
+#### Summary and questions
+
+For Japanese, `yap web` also helps when you lose the thread. A panel beside the captions (✦ or `A`) shows:
+
+- **Now** and **So far:** what is being talked about, and a summary of the session so far, oldest first, in the language you translate into (English if you don't translate, or translate into Japanese). It's updated every 6 lines, or 15 seconds after a new line. Points stay as they were written, and new ones are added at the end with a blue dot. Click a point to mark everything up to it as read; **3 new** jumps to the first unread one. A point changes only when it was wrong, and is then marked ✎ corrected, with the old text struck through.
+- **Questions and requests** that may need an answer from you: what is asked, and two or three replies you could give in Japanese, with furigana and their meaning. 〇〇 marks a fact to fill in. A question is sent to the LLM as soon as its line ends, without waiting for the translation. While one is open, its line is marked and the tab's title shows ❓. yap can't hear your answer, so press **Done** once you've dealt with it; it also goes away when someone else answers or the conversation moves on.
+
+Under **About you** in the settings, give your name and role, so questions put to you by name are told apart from those put to others. Without it, you get a card for every question put to someone by name. The LLM can miss a question or get a point wrong, so check the line (**Show line**) when it matters. It marks names and numbers it suspects were misheard with (?), and when a line is corrected after it was sent, the next update fixes the summary. The downloaded transcript includes the summary.
+
+It uses the model chosen under LLM and works with either engine. It makes its own requests, one at a time, on top of the one per line for corrections and translation. Turn it off with **Follow the conversation** in the settings. If your saved settings didn't send captions to the LLM before, it stays off until you turn it on.
+
+#### Setup
+
 It needs the same setup as `yap listen`: an OpenCode key in `~/.config/yap/.env` for the LLM features, and System Audio Recording permission for the terminal. The page only accepts connections from this Mac. Use `--port` to serve it on another port and `--no-open` to not open the browser.
 
 ### Usage
