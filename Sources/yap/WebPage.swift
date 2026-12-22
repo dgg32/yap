@@ -205,7 +205,6 @@ input[type=range] { width: 100%; }
   <div class="actions">
     <button id="toggle" title="Start or stop captioning">Stop</button>
     <button id="lostBtn" title="What was said in the last two minutes (L)">I'm lost</button>
-    <button id="prepBtn" title="Meeting prep: agenda, attendees, slide text (P)">Prep</button>
     <button id="assistBtn" class="icon" title="Summary and questions (A)">✦</button>
     <button id="captionMode" class="icon" title="Caption mode: only the latest lines, large (C)">▭</button>
     <button id="exportBtn" class="icon" title="Download the transcript">⤓</button>
@@ -818,11 +817,6 @@ $("applyBtn").onclick = async () => {
   }
 };
 $("defaultsBtn").onclick = () => fillForm({ ...server.defaults, vocabulary: $("vocabulary").value, about: $("about").value, prep: $("prep").value, input: "" });
-$("prepBtn").onclick = () => {
-  document.body.classList.add("settings-open");
-  document.querySelector("aside").scrollTop = 0;
-  $("prep").focus();
-};
 $("termsBtn").onclick = async () => {
   const button = $("termsBtn"), label = button.textContent;
   button.disabled = true; button.textContent = "Looking for names and terms…";
@@ -874,7 +868,6 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "c") $("captionMode").click();
   if (e.key === "a") $("assistBtn").click();
   if (e.key === "l") $("lostBtn").click();
-  if (e.key === "p") { e.preventDefault(); $("prepBtn").click(); }
 });
 
 loadSettings().then(connect);

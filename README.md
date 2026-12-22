@@ -28,10 +28,10 @@ This opens http://localhost:8765 and starts captioning what your Mac plays: Japa
 
 #### Catching up and preparing
 
-Reading fast captions while listening is hard. Two buttons help:
+Reading fast captions while listening is hard. Two things help:
 
 - **I'm lost** (or `L`): sums up the last two minutes in up to three points, and says what is being talked about now. For Japanese, with **Follow the conversation** on.
-- **Prep** (or `P`): before a meeting, paste the agenda, attendees or slide text. The LLM uses it to recognize names and topics: the first 6,000 characters for the summary, 2,000 for each line. **Add its names and terms to the vocabulary** picks out up to 20 for Whisper too; check them, then **Apply & restart**. The text is saved in `~/.config/yap` and sent to OpenCode with the captions.
+- **Meeting prep**, at the top of the settings (⚙ or `S`): before a meeting, paste the agenda, attendees or slide text. The LLM uses it to recognize names and topics: the first 6,000 characters for the summary, 2,000 for each line. **Add its names and terms to the vocabulary** picks out up to 20 for Whisper too; check them, then **Apply & restart**. The text is saved in `~/.config/yap` and sent to OpenCode with the captions.
 
 #### Summary and questions
 
