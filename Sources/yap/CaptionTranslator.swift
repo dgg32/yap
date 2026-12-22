@@ -25,6 +25,8 @@ final class CaptionTranslator {
         var translation: String?
         /// The LLM's reading of `text`, with --reading when the LLM is used; nil means the dictionary's.
         var reading: AlignedReading?
+        /// The line in a few words, with --gist; "" if there is nothing to grasp in it.
+        var gist: String?
     }
 
     private let llm: LLMTranslator?
@@ -50,7 +52,7 @@ final class CaptionTranslator {
     /// `environment`, and a failing translation is reported to `notify`.
     static func make(
         from source: Locale, to target: String?, backend: TranslatorBackend = .apple, corrects: Bool = false,
-        readings: Bool = false, vocabulary: Vocabulary = Vocabulary(),
+        readings: Bool = false, gists: Bool = false, vocabulary: Vocabulary = Vocabulary(), context: String = "",
         environment: [String: String] = ProcessInfo.processInfo.environment,
         notify: @escaping @Sendable (String) -> Void = CaptureControl.standardError
     ) async throws -> CaptionTranslator {
@@ -62,7 +64,7 @@ final class CaptionTranslator {
         }
         let llm = LLMTranslator(
             config: try LLMTranslator.Config.load(environment: environment), source: source, target: target, corrects: corrects,
-            readings: readings, vocabulary: vocabulary
+            readings: readings, gists: gists, vocabulary: vocabulary, context: context
         )
         let fallback: TranslationSession? = if let target { try? await appleSession(from: source, to: target) } else { nil }
         return CaptionTranslator(llm: llm, session: fallback, notify: notify)
@@ -76,7 +78,7 @@ final class CaptionTranslator {
         do {
             _ = try await LLMTranslator(
                 config: llm.config, source: llm.source, target: llm.target, corrects: llm.corrects,
-                readings: llm.readings, vocabulary: llm.vocabulary
+                readings: llm.readings, gists: llm.gists, vocabulary: llm.vocabulary, context: llm.context
             ).process("こんにちは")
         } catch let error as CaptionTranslatorError {
             throw error
@@ -123,9 +125,9 @@ final class CaptionTranslator {
                 let corrected = reply.corrected ?? text
                 // Without a translation the LLM was only asked to correct, or the translation came back empty
                 if reply.translation != nil || session == nil {
-                    return Result(text: corrected, translation: reply.translation, reading: reply.reading)
+                    return Result(text: corrected, translation: reply.translation, reading: reply.reading, gist: reply.gist)
                 }
-                return await Result(text: corrected, translation: appleTranslation(of: corrected), reading: reply.reading)
+                return await Result(text: corrected, translation: appleTranslation(of: corrected), reading: reply.reading, gist: reply.gist)
             } catch {
                 // Stopping: the request was cancelled, not failed, and no one is waiting for a fallback
                 guard !Task.isCancelled else { return Result(text: text) }

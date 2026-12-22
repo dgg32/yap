@@ -189,6 +189,9 @@ final class CaptionAssembler {
                     ?? AlignedReading(text: result.text, reading: reading)?.ruby
                 sink.handle(.note(line: index, kind: .reading, text: reading, ruby: ruby))
             }
+            if let gist = result.gist {
+                sink.handle(.note(line: index, kind: .gist, text: gist))
+            }
             if let translation = result.translation, !translation.isEmpty {
                 sink.handle(.note(line: index, kind: .translation, text: translation))
             }

@@ -102,6 +102,38 @@ import Testing
         #expect(state.asks[0].replies[0].ruby == [["〇〇"], ["日", "にち"], ["までに"], ["送", "おく"], ["ります。"]])
     }
 
+    @Test func catchUpCoversTwoMinutesOrTheLastLines() throws {
+        let now = Date.now
+        func line(_ id: Int, _ ago: TimeInterval) -> (line: Assistant.Line, time: Date) { (.init(id: id, text: "\(id)"), now - ago) }
+        let busy = (1...10).map { line($0, Double(11 - $0) * 15) }
+        #expect(Assistant.catchUpLines(of: busy, at: now).map(\.id) == Array(3...10))
+        // After a long silence, the last lines still
+        let quiet = (1...10).map { line($0, 1000) }
+        #expect(Assistant.catchUpLines(of: quiet, at: now).map(\.id) == Array(6...10))
+        #expect(try Assistant.catchUp(from: #"{"missed": ["一", " ", 3, "二"], "now": "预算"}"#) == .init(missed: ["一", "二"], now: "预算"))
+        #expect(throws: (any Error).self) { try Assistant.catchUp(from: "sorry") }
+    }
+
+    @Test func prepIsBackgroundAndGoesToBoth() throws {
+        #expect(MeetingPrep.prompt("  \n", limit: 10) == "")
+        #expect(MeetingPrep.prompt("abcdef", limit: 3).contains("\nabc\n"))
+        #expect(try MeetingPrep.terms(from: ##"{"terms": ["Neo4j", " Neo4j", "", "#x", "一輝=かずき"]}"##) == ["Neo4j", "一輝=かずき"])
+        let config = LLMTranslator.Config(apiKey: "x", baseURL: URL(string: "http://127.0.0.1:9")!, model: "m", reasoningEffort: "low")
+        let llm = LLMTranslator(config: config, source: Locale(identifier: "ja-JP"), target: "zh-Hans", gists: true, context: "議題：予算")
+        #expect(llm.systemPrompt.contains("議題：予算"))
+    }
+
+    @Test func gistComesWithTheTranslation() throws {
+        let config = LLMTranslator.Config(apiKey: "x", baseURL: URL(string: "http://127.0.0.1:9")!, model: "m", reasoningEffort: "low")
+        let llm = LLMTranslator(config: config, source: Locale(identifier: "ja-JP"), target: "zh-Hans", gists: true)
+        #expect(try llm.reply(from: #"{"translation": "t", "gist": "**1/27** 公开"}"#, for: "x").gist == "**1/27** 公开")
+        // Empty means there's nothing to grasp; missing means there's no gist to show
+        #expect(try llm.reply(from: #"{"translation": "t", "gist": ""}"#, for: "x").gist == "")
+        #expect(try llm.reply(from: #"{"translation": "t"}"#, for: "x").gist == nil)
+        #expect(WebSettings().gist)
+        #expect(throws: (any Error).self) { try Listen.parse(["-l", "ja-JP", "--engine", "whisper", "--correct", "--gist"]) }
+    }
+
     @Test func assistantIsOnlyForJapaneseAndNotForcedOnLocalSettings() throws {
         func settings(_ json: String) throws -> WebSettings { try JSONDecoder().decode(WebSettings.self, from: Data(json.utf8)) }
         #expect(WebSettings().assists)

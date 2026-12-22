@@ -89,9 +89,24 @@ final class ConversationAssistant {
     static let batchDelay: Duration = .seconds(15)
     static let retryDelay: Duration = .seconds(15)
 
+    /// What the reader missed, for when they lose the thread.
+    struct CatchUp: Equatable, Encodable {
+        var missed: [String]
+        var now: String
+    }
+
+    /// How far back a catch-up goes. When less was said, it covers the last `catchUpLines` lines.
+    static let catchUpSpan: TimeInterval = 120
+    static let catchUpLines = 5
+
     private(set) var state = State()
     private let chat: LLMChat
     private let systemPrompt: String
+    private let catchUpPrompt: String
+    /// The lines of the last while and when they ended, corrected as corrections come in.
+    private var recent: [(line: Line, time: Date)] = []
+    /// The words being said, not a line yet.
+    private var live = ""
     private let vocabulary: Vocabulary
     private let notify: (String) -> Void
     private let update: (State) -> Void
@@ -115,11 +130,13 @@ final class ConversationAssistant {
 
     /// `language` is what the summary is written in, and `about` who the reader is.
     init(
-        config: LLMTranslator.Config, language: String, about: String = "", vocabulary: Vocabulary = Vocabulary(),
+        config: LLMTranslator.Config, language: String, about: String = "", prep: String = "", vocabulary: Vocabulary = Vocabulary(),
         notify: @escaping (String) -> Void, update: @escaping (State) -> Void
     ) {
         chat = LLMChat(config: config, timeout: 30)
-        systemPrompt = Self.systemPrompt(language: language, about: about, vocabulary: vocabulary)
+        let background = MeetingPrep.prompt(prep, limit: MeetingPrep.limit)
+        systemPrompt = Self.systemPrompt(language: language, about: about, vocabulary: vocabulary) + background
+        catchUpPrompt = Self.catchUpPrompt(language: language, about: about, vocabulary: vocabulary) + background
         self.vocabulary = vocabulary
         self.notify = notify
         self.update = update
@@ -129,7 +146,12 @@ final class ConversationAssistant {
 
     func handle(_ event: CaptionEvent) {
         switch event {
+        case let .live(final, tentative):
+            live = final + tentative
         case let .line(id, text):
+            live = ""
+            recent.append((Line(id: id, text: text), .now))
+            if recent.count > 200 { recent.removeFirst() }
             open[id] = text
             // A question can't wait a second or two for its correction and translation: the reader has to
             // answer. The lines before it go along, so the order holds.
@@ -139,6 +161,7 @@ final class ConversationAssistant {
                 schedule()
             }
         case let .note(line, .correction, text, _):
+            if let index = recent.lastIndex(where: { $0.line.id == line }) { recent[index].line.text = text }
             if open[line] != nil { open[line] = text }
             if let index = waiting.firstIndex(where: { $0.id == line }) { waiting[index].text = text }
             correctSent(line, to: text)
@@ -178,6 +201,42 @@ final class ConversationAssistant {
         cancelled = true
         timer?.cancel()
         request?.cancel()
+    }
+
+    // MARK: Catching up
+
+    /// Sums up the last two minutes, or nil if nothing has been said yet. It has its own request, so it
+    /// neither waits for the summary's nor changes the summary.
+    func catchUp() async throws -> CatchUp? {
+        let lines = Self.catchUpLines(of: recent, at: .now)
+        guard !lines.isEmpty || !live.isEmpty else { return nil }
+        let user = Self.catchUpMessage(state: state, lines: lines, live: live)
+        return try Self.catchUp(from: await chat.reply(system: catchUpPrompt, user: user, json: true, temperature: 0))
+    }
+
+    static func catchUpLines(of recent: [(line: Line, time: Date)], at now: Date) -> [Line] {
+        let inSpan = recent.filter { now.timeIntervalSince($0.time) <= catchUpSpan }.count
+        return recent.suffix(max(inSpan, catchUpLines)).map(\.line)
+    }
+
+    nonisolated static func catchUpMessage(state: State, lines: [Line], live: String) -> String {
+        var parts: [String] = []
+        if !state.points.isEmpty {
+            parts.append("The conversation until then and since, for background:\n"
+                + state.points.suffix(contextPoints).map { "- \($0.text)" }.joined(separator: "\n"))
+        }
+        parts.append("The last lines, oldest first:\n" + lines.map(\.text).joined(separator: "\n"))
+        if !live.isEmpty { parts.append("Being said right now (still changing):\n" + live) }
+        return parts.joined(separator: "\n\n")
+    }
+
+    nonisolated static func catchUp(from content: String) throws -> CatchUp {
+        guard let object = LLMChat.jsonObject(in: content) else {
+            throw CaptionTranslatorError.llmRequest("it didn't reply with JSON: \(content.prefix(200))")
+        }
+        func clean(_ value: Any?) -> String { (value as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
+        let missed = (object["missed"] as? [Any] ?? []).map { clean($0) }.filter { !$0.isEmpty }
+        return CatchUp(missed: Array(missed.prefix(3)), now: clean(object["now"]))
     }
 
     // MARK: Requests
@@ -271,16 +330,15 @@ final class ConversationAssistant {
         return endings.contains { bare.hasSuffix($0) }
     }
 
-    nonisolated static func systemPrompt(language: String, about: String, vocabulary: Vocabulary) -> String {
-        let name = Locale(identifier: "en").localizedString(forIdentifier: language) ?? language
+    nonisolated private static func name(of language: String) -> String {
+        Locale(identifier: "en").localizedString(forIdentifier: language) ?? language
+    }
+
+    /// What every request starts with: the situation, the reader and how to write for them.
+    nonisolated private static func preamble(language: String, about: String, vocabulary: Vocabulary) -> String {
+        let name = name(of: language)
         let about = about.trimmingCharacters(in: .whitespacesAndNewlines)
         let reader = about.isEmpty ? "" : "\nAbout the reader: \(about)"
-        // Without a name, a question to 田中さん may well be the reader's: better one card too many
-        let others = about.isEmpty
-            ? "(but do give questions put to someone by name, with that name in \"text\": it may be the reader)"
-            : "questions put by name or role to someone who isn't the reader (as described above; but a question put "
-                + "to nobody in particular about the reader's own field or work counts as theirs, also a basic one, "
-                + "unless the speaker goes on to answer it),"
         var terms = ""
         if !vocabulary.terms.isEmpty {
             let listed = vocabulary.terms.prefix(LLMTranslator.vocabularyLimit).map { term in
@@ -301,6 +359,33 @@ final class ConversationAssistant {
         must show their address"; never "the speaker thinks", "is explaining", "is discussing", "has not finished". \
         Name a person only when it matters who (who decides, does or asks something). Keep a proposal, an opinion or \
         a doubt recognizable in a word or two ("Proposal: ...").
+        """
+    }
+
+    nonisolated static func catchUpPrompt(language: String, about: String, vocabulary: Vocabulary) -> String {
+        """
+        \(preamble(language: language, about: about, vocabulary: vocabulary))
+
+        The reader just lost the thread and pressed a button for help. You get the last lines. In \(name(of: language)), give:
+        "missed": what was said in the last lines, as 1 to 3 points, oldest first, the most important things only: \
+        what was decided, asked, proposed or explained, with its numbers, dates and names. Enough to follow on from here.
+        "now": what is being talked about right now, in one short phrase, so that the next sentence makes sense.
+        Use the background only to understand the lines. Don't mention the captions, or that something is unclear or \
+        unfinished; leave out what can't be understood. Put "(?)" after a name, number or term that is likely misheard.
+        Reply with JSON only: {"missed": ["..."], "now": "..."}
+        """
+    }
+
+    nonisolated static func systemPrompt(language: String, about: String, vocabulary: Vocabulary) -> String {
+        let name = name(of: language)
+        // Without a name, a question to 田中さん may well be the reader's: better one card too many
+        let others = about.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "(but do give questions put to someone by name, with that name in \"text\": it may be the reader)"
+            : "questions put by name or role to someone who isn't the reader (as described above; but a question put "
+                + "to nobody in particular about the reader's own field or work counts as theirs, also a basic one, "
+                + "unless the speaker goes on to answer it),"
+        return """
+        \(preamble(language: language, about: about, vocabulary: vocabulary))
 
         You get the summary points so far (P1, P2, …), what is still open, earlier lines, and new lines with their numbers. Give:
         1. "now": the topic of this moment in \(name), as a short phrase like a headline, with its key fact if there is one.

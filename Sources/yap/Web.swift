@@ -86,6 +86,10 @@ struct WebSettings: Codable, Equatable {
     var assist = true
     /// Who the reader is (name, role), so the assistant can tell what is addressed to them, or "".
     var about = ""
+    /// Whether the LLM also gives each line in a few words, in the translation's request.
+    var gist = true
+    /// Background for the LLM on what will be said (`MeetingPrep`), or "".
+    var prep = ""
 
     init() {}
 
@@ -111,6 +115,8 @@ struct WebSettings: Codable, Equatable {
         // Settings saved before there was an assistant: on only if the lines went to the LLM already
         assist = try c.decodeIfPresent(Bool.self, forKey: .assist) ?? captionsUseLLM
         about = try c.decodeIfPresent(String.self, forKey: .about) ?? d.about
+        gist = try c.decodeIfPresent(Bool.self, forKey: .gist) ?? d.gist
+        prep = try c.decodeIfPresent(String.self, forKey: .prep) ?? d.prep
     }
 
     static let directory = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/yap")
@@ -122,6 +128,8 @@ struct WebSettings: Codable, Equatable {
               let settings = try? JSONDecoder().decode(WebSettings.self, from: data) else { return WebSettings() }
         return settings
     }
+
+    static let prepFile = directory.appendingPathComponent("web-prep.txt")
 
     func save() throws {
         try FileManager.default.createDirectory(at: Self.directory, withIntermediateDirectories: true)
@@ -144,6 +152,12 @@ struct WebSettings: Codable, Equatable {
             if !translate.isEmpty { args += ["--translate", translate, "--translator", translator] }
             if correct, isJapanese { args.append("--correct") }
             if reading, isJapanese { args.append("--reading") }
+            if gist, !translate.isEmpty, translator == "llm" { args.append("--gist") }
+            if captionsUseLLM, !prep.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                try FileManager.default.createDirectory(at: Self.directory, withIntermediateDirectories: true)
+                try prep.write(to: Self.prepFile, atomically: true, encoding: .utf8)
+                args += ["--context", Self.prepFile.path]
+            }
         }
         if !vocabulary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             try FileManager.default.createDirectory(at: Self.directory, withIntermediateDirectories: true)
@@ -357,7 +371,7 @@ final class CaptionSession {
             assistant = ConversationAssistant(
                 config: try LLMTranslator.Config.load(environment: environment),
                 language: settings.translate.isEmpty || settings.translate == "ja" ? "en" : settings.translate,
-                about: settings.about, vocabulary: Vocabulary(parsing: settings.vocabulary),
+                about: settings.about, prep: settings.prep, vocabulary: Vocabulary(parsing: settings.vocabulary),
                 notify: { [weak self] in self?.log($0) },
                 update: { [weak self] state in
                     guard let self, id == sessionID, let json = state.json else { return }
@@ -422,6 +436,18 @@ final class CaptionSession {
             if history.count > 20000 { history.removeFirst(history.count - 20000) }
             broadcast(json)
         }
+    }
+
+    /// What the reader missed in the last two minutes, as JSON; nil if nothing was said yet.
+    func catchUp() async throws -> Data? {
+        guard let assistant, let result = try await assistant.catchUp() else { return nil }
+        return try JSONEncoder().encode(result)
+    }
+
+    /// Names and terms in `prep` for the vocabulary, as JSON.
+    func terms(in prep: String) async throws -> Data {
+        let environment = ProcessInfo.processInfo.environment.merging(settings.environment) { _, new in new }
+        return try JSONEncoder().encode(await MeetingPrep.terms(in: prep, config: .load(environment: environment)))
     }
 
     /// Whether an OpenCode key is set, for the page to warn when the LLM settings can't work.
@@ -511,6 +537,13 @@ final class WebServer {
             } catch {
                 connection.respond(status: "400 Bad Request", type: "text/plain", body: Data(error.localizedDescription.utf8))
             }
+        case ("POST", "/api/catchup"):
+            respond(on: connection) { [session] in try await session.catchUp() ?? Data("null".utf8) }
+        case ("POST", "/api/terms"):
+            guard let prep = try? JSONDecoder().decode([String: String].self, from: request.body)["prep"] else {
+                return connection.respond(status: "400 Bad Request", type: "text/plain", body: Data("No prep".utf8))
+            }
+            respond(on: connection) { [session] in try await session.terms(in: prep) }
         case ("POST", "/api/start"):
             session.start()
             connection.respond(status: "204 No Content", type: "text/plain", body: Data())
@@ -519,6 +552,17 @@ final class WebServer {
             connection.respond(status: "204 No Content", type: "text/plain", body: Data())
         default:
             connection.respond(status: "404 Not Found", type: "text/plain", body: Data("Not found".utf8))
+        }
+    }
+
+    /// Answers with the JSON `work` comes up with, once it has: it asks the LLM, which takes seconds.
+    private func respond(on connection: HTTPConnection, with work: @escaping @MainActor () async throws -> Data) {
+        Task {
+            do {
+                connection.respond(status: "200 OK", type: "application/json", body: try await work())
+            } catch {
+                connection.respond(status: "502 Bad Gateway", type: "text/plain; charset=utf-8", body: Data(error.localizedDescription.utf8))
+            }
         }
     }
 

@@ -84,14 +84,29 @@ body.no-trans .trans { display: none; }
 .copy { -webkit-user-select: none; user-select: none; float: right; opacity: 0; font-size: 12px; padding: 2px 8px; margin-top: 6px; }
 .line:hover .copy { opacity: .8; }
 
+/* Gist view: a few words per line. Clicking them shows the line and its translation */
+.gist { display: none; font-size: calc(var(--size) * .85); line-height: 1.45; cursor: pointer; }
+.gist b { color: var(--accent); font-weight: 700; }
+body.gist-view .gist { display: block; }
+body.gist-view .line { padding-top: 7px; padding-bottom: 8px; }
+body.gist-view .line:not(.open) > :not(.gist) { display: none; }
+body.gist-view .line.open { padding-left: 12px; border-left: 3px solid var(--accent); margin-left: -15px; }
+body.gist-view .line.open .orig { font-size: calc(var(--size) * .75); }
+body.gist-view .line.open .trans { font-size: calc(var(--size) * .65); }
+body.gist-view .line.filler:not(.open):not(.asked) { display: none; }
+body.gist-view .line.pending .gist:empty::after { content: "···"; color: var(--faint); letter-spacing: .2em; }
+body.gist-view { --live-lines: 1; }
+body:not(.gists) #gistBtn { display: none; }
+#gistBtn.on { border-color: var(--accent); color: var(--accent); }
+
 #live {
   --live-size: calc(var(--size) * .8);
-  flex: none; height: calc(var(--live-size) * 1.6 * 2 + 24px); padding: 12px max(24px, 6vw);
+  flex: none; height: calc(var(--live-size) * 1.6 * var(--live-lines, 2) + 24px); padding: 12px max(24px, 6vw);
   font-size: var(--live-size); line-height: 1.6; color: var(--muted);
   border-top: 1px solid var(--line); background: var(--panel);
 }
-/* Two lines, the newest words kept in view as the text grows */
-#live .text { height: calc(var(--live-size) * 1.6 * 2); overflow: hidden; display: flex; flex-direction: column; justify-content: flex-end; }
+/* Two lines (one in the gist view), the newest words kept in view as the text grows */
+#live .text { height: calc(var(--live-size) * 1.6 * var(--live-lines, 2)); overflow: hidden; display: flex; flex-direction: column; justify-content: flex-end; }
 #live .final { color: var(--text); opacity: .8; }
 #live:empty::before { content: attr(data-placeholder); color: var(--faint); font-size: 15px; }
 
@@ -105,7 +120,15 @@ body.caption { --size: 40px; }
   display: none; flex-direction: column; min-height: 0;
 }
 body.assists.assist-open #assist { display: flex; }
-body:not(.assists) #assistBtn { display: none; }
+body:not(.assists) #assistBtn, body:not(.assists) #lostBtn { display: none; }
+#lostBtn { border-color: var(--accent); color: var(--accent); font-weight: 600; white-space: nowrap; }
+#recap { flex: none; max-height: 45%; overflow-y: auto; padding: 14px 18px; border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--accent) 12%, transparent); }
+#recap .top { display: flex; align-items: center; gap: 8px; font-size: 12px; font-weight: 600; color: var(--accent); }
+#recap .top span { flex: 1; }
+#recap .top button { font-size: 12px; font-weight: 400; padding: 2px 8px; color: var(--text); }
+#recap ul { margin: 8px 0; padding-left: 18px; font-size: 16px; }
+#recap li { margin-bottom: 4px; }
 #assistBtn.alert { border-color: var(--warn); color: var(--warn); }
 #assist h2 { font-size: 13px; color: var(--muted); margin: 20px 0 8px; font-weight: 600; }
 #assist .now { font-size: 17px; line-height: 1.5; }
@@ -143,7 +166,7 @@ body.no-ruby .reply rt { display: none; }
 .line.asked { border-left: 3px solid var(--warn); padding-left: 12px; margin-left: -15px; }
 
 #jump {
-  position: absolute; bottom: calc(var(--size) * .8 * 1.6 * 2 + 40px); left: 50%; transform: translateX(-50%);
+  position: absolute; bottom: calc(var(--size) * .8 * 1.6 * var(--live-lines, 2) + 40px); left: 50%; transform: translateX(-50%);
   display: none; box-shadow: 0 4px 18px rgba(0,0,0,.35);
 }
 #jump.show { display: block; }
@@ -196,6 +219,9 @@ input[type=range] { width: 100%; }
   </div>
   <div class="actions">
     <button id="toggle" title="Start or stop captioning">Stop</button>
+    <button id="lostBtn" title="What was said in the last two minutes (L)">I'm lost</button>
+    <button id="gistBtn" title="A few words per line instead of the full text (G)">Gist</button>
+    <button id="prepBtn" title="Meeting prep: agenda, attendees, slide text (P)">Prep</button>
     <button id="assistBtn" class="icon" title="Summary and questions (A)">✦</button>
     <button id="captionMode" class="icon" title="Caption mode: only the latest lines, large (C)">▭</button>
     <button id="exportBtn" class="icon" title="Download the transcript">⤓</button>
@@ -213,6 +239,7 @@ input[type=range] { width: 100%; }
   <button id="jump">↓ Latest</button>
   </div>
   <div id="assist">
+    <div id="recap" aria-live="polite" hidden></div>
     <div id="asks" aria-live="polite"></div>
     <div id="nowBox"><h2>Now</h2><div class="now" id="now"></div></div>
     <div id="sofar">
@@ -226,6 +253,17 @@ input[type=range] { width: 100%; }
     <div id="keyWarning" class="banner warn" hidden>
       No OpenCode key found, so the LLM settings won't work. Add <code>OPENCODE_API_KEY=…</code> to
       <code>~/.config/yap/.env</code>, then apply again.
+    </div>
+
+    <h2>Meeting prep</h2>
+    <div class="field">
+      <textarea id="prep" data-key="prep" style="min-height:160px;font-family:inherit" placeholder="Before the meeting, paste what you have: the agenda, who attends, slide text, last meeting's notes."></textarea>
+      <span class="hint" id="prepCount"></span>
+      <span class="hint">Helps the LLM recognize names and topics. It's sent to OpenCode with the captions. Then press <b>Apply &amp; restart</b>, before the meeting starts. Replace it for the next one.</span>
+    </div>
+    <div class="field">
+      <button id="termsBtn">Add its names and terms to the vocabulary</button>
+      <span class="hint" id="termsResult">So that Whisper spells them right too. Check them under Vocabulary before you apply.</span>
     </div>
 
     <h2>Display</h2>
@@ -274,6 +312,8 @@ input[type=range] { width: 100%; }
         <option value="apple">Apple, on-device</option>
       </select>
     </div>
+    <label class="check" data-needs="whisper translate llm"><input type="checkbox" id="gistOn" data-key="gist">
+      <span>Gist of each line<small>Each line in a few words, in the same request as the translation. Shown with the Gist button.</small></span></label>
     <div class="row">
       <div class="field">
         <label for="llmModel">Model</label>
@@ -378,7 +418,7 @@ let session = { id: null, settings: null, el: null, lines: new Map() };
 let running = false;
 
 // ---------- Display preferences (kept in this browser) ----------
-const prefs = Object.assign({ size: 28, ruby: true, trans: true, heard: true, caption: false, assist: true },
+const prefs = Object.assign({ size: 28, ruby: true, trans: true, heard: true, caption: false, assist: true, gist: true },
   JSON.parse(localStorage.getItem("yap.prefs") || "{}"));
 function applyPrefs() {
   document.documentElement.style.setProperty("--size", prefs.size + "px");
@@ -387,6 +427,8 @@ function applyPrefs() {
   document.body.classList.toggle("no-heard", !prefs.heard);
   document.body.classList.toggle("caption", prefs.caption);
   document.body.classList.toggle("assist-open", prefs.assist);
+  document.body.classList.toggle("gist-view", prefs.gist && document.body.classList.contains("gists"));
+  $("gistBtn").classList.toggle("on", prefs.gist);
   if (prefs.caption) document.body.style.removeProperty("--size");
   $("size").value = prefs.size; $("showRuby").checked = prefs.ruby;
   $("showTrans").checked = prefs.trans; $("showHeard").checked = prefs.heard;
@@ -397,6 +439,7 @@ $("showRuby").onchange = (e) => { prefs.ruby = e.target.checked; applyPrefs(); }
 $("showTrans").onchange = (e) => { prefs.trans = e.target.checked; applyPrefs(); };
 $("showHeard").onchange = (e) => { prefs.heard = e.target.checked; applyPrefs(); };
 $("captionMode").onclick = () => { prefs.caption = !prefs.caption; applyPrefs(); scrollToEnd(true); };
+$("gistBtn").onclick = () => { prefs.gist = !prefs.gist; applyPrefs(); markRecent(); scrollToEnd(); };
 $("assistBtn").onclick = () => { prefs.assist = !prefs.assist; applyPrefs(); markAlert(); scrollToEnd(); };
 applyPrefs();
 
@@ -454,6 +497,10 @@ function startSession(ev) {
   $("summary").textContent = summary(ev.settings);
   document.body.classList.toggle("assists", ev.settings.assist && ev.settings.locale.startsWith("ja"));
   $("points").replaceChildren();
+  const s = ev.settings;
+  document.body.classList.toggle("gists", !!(s.gist && s.engine === "whisper" && s.translate && s.translator === "llm"));
+  applyPrefs();
+  $("recap").hidden = true;
   renderAssist({ now: "", points: [], asks: [] });
 }
 
@@ -477,8 +524,11 @@ function addLine(ev) {
   };
   const trans = document.createElement("div");
   trans.className = "trans"; trans.lang = s.translate || "";
-  el.append(copy, orig, trans);
-  const line = { el, orig, trans, heard: ev.text, text: ev.text, translation: "" };
+  const gist = document.createElement("div");
+  gist.className = "gist"; gist.lang = s.translate || ""; gist.title = "Click for the full line";
+  gist.onclick = () => el.classList.toggle("open");
+  el.append(gist, copy, orig, trans);
+  const line = { el, orig, trans, gist, heard: ev.text, text: ev.text, translation: "" };
   session.lines.set(String(ev.id), line);
   session.el.append(el);
   markRecent();
@@ -513,6 +563,12 @@ function applyNote(ev) {
     } else {
       line.orig.title = ev.text;
     }
+  } else if (ev.kind === "gist") {
+    // **bold** around what matters most
+    line.gist.replaceChildren(...ev.text.split("**").map((t, i) => (i % 2 ? node("b", "", t) : t)));
+    line.el.classList.toggle("filler", !ev.text);
+    line.hasGist = true;
+    markRecent();
   } else if (ev.kind === "translation") {
     line.translation = ev.text;
     line.trans.textContent = ev.text;
@@ -520,8 +576,16 @@ function applyNote(ev) {
   scrollToEnd();
 }
 
+// The line has all its notes. Without a gist (the request failed), the gist view shows the translation.
+function notesDone(ev) {
+  const line = session.lines.get(String(ev.line));
+  if (!line) return;
+  line.el.classList.remove("pending");
+  if (!line.hasGist) line.gist.textContent = line.translation || line.text;
+}
+
 function markRecent() {
-  const all = sectionsEl.querySelectorAll(".line");
+  const all = sectionsEl.querySelectorAll(document.body.classList.contains("gist-view") ? ".line:not(.filler)" : ".line");
   document.querySelectorAll(".line.recent").forEach((e) => e.classList.remove("recent"));
   [...all].slice(-2).forEach((e) => e.classList.add("recent"));
 }
@@ -553,15 +617,55 @@ const node = (tag, className, text) => {
 };
 const openAsks = () => assistState.asks.filter((a) => !handled.has(session.id + ":" + a.line));
 
+// Notes where the first point in view is, and returns what puts it back there once the panel is drawn
+function holdPlace() {
+  const pane = $("points"), paneTop = pane.getBoundingClientRect().top;
+  const anchor = [...pane.children].find((p) => p.getBoundingClientRect().bottom > paneTop);
+  const anchorTop = anchor?.getBoundingClientRect().top;
+  return () => { if (anchor?.isConnected) pane.scrollTop += anchor.getBoundingClientRect().top - anchorTop; };
+}
+
+// "I'm lost": what was said in the last two minutes, above everything else in the panel
+function showRecap(title, ...content) {
+  const putBack = holdPlace();
+  const top = node("div", "top"), close = node("button", "", "Close");
+  close.onclick = () => { const back = holdPlace(); $("recap").hidden = true; back(); };
+  top.append(node("span", "", title), close);
+  $("recap").replaceChildren(top, ...content);
+  $("recap").hidden = false;
+  putBack();
+}
+$("lostBtn").onclick = async () => {
+  if ($("lostBtn").disabled) return;
+  $("lostBtn").disabled = true;
+  if (!prefs.assist) { prefs.assist = true; applyPrefs(); markAlert(); }
+  const asked = session.id;
+  showRecap("Catching you up…");
+  try {
+    const r = await fetch("/api/catchup", { method: "POST", headers: { "Content-Type": "application/json" } });
+    if (!r.ok) throw new Error(await r.text());
+    const recap = await r.json();
+    if (asked !== session.id) return;
+    if (!recap) { showRecap("Nothing has been said yet."); return; }
+    const lang = session.settings.translate || "en";
+    const list = node("ul"), now = node("div", "now", "→ " + recap.now);
+    list.lang = now.lang = lang;
+    list.append(...recap.missed.map((m) => node("li", "", m)));
+    const time = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    showRecap("Last 2 minutes · " + time, list, ...(recap.now ? [now] : []));
+  } catch (e) {
+    if (asked === session.id) showRecap("Couldn't catch you up", node("div", "waiting", e.message));
+  } finally {
+    $("lostBtn").disabled = false;
+  }
+};
+
 function renderAssist(ev) {
   assistState = ev;
   session.el.assist = ev;
   const lang = session.settings.translate || "en";
   const asks = openAsks();
-  // Where the first point in view is now, to put it back there once everything is drawn
-  const pane = $("points"), paneTop = pane.getBoundingClientRect().top;
-  const anchor = [...pane.children].find((p) => p.getBoundingClientRect().bottom > paneTop);
-  const anchorTop = anchor?.getBoundingClientRect().top;
+  const putBack = holdPlace();
   // Newest first, where the reader looks
   const cards = [...asks].reverse().map((a) => {
     const card = node("div", "ask");
@@ -571,6 +675,7 @@ function renderAssist(ev) {
       if (prefs.caption) { prefs.caption = false; applyPrefs(); }
       follow = false;
       $("jump").classList.add("show");
+      session.lines.get(String(a.line))?.el.classList.add("open");
       session.lines.get(String(a.line))?.el.scrollIntoView({ block: "center" });
     };
     done.onclick = () => {
@@ -595,7 +700,7 @@ function renderAssist(ev) {
   $("nowBox").hidden = !ev.now;
   $("now").textContent = ev.now; $("now").lang = lang;
   renderPoints(ev.points, lang);
-  if (anchor?.isConnected) pane.scrollTop += anchor.getBoundingClientRect().top - anchorTop;
+  putBack();
 
   const lines = new Set(asks.map((a) => String(a.line)));
   session.lines.forEach((line, id) => line.el.classList.toggle("asked", lines.has(id)));
@@ -682,7 +787,7 @@ function connect() {
       case "line": addLine(ev); break;
       case "note": applyNote(ev); break;
       case "assist": renderAssist(ev); break;
-      case "notesDone": session.lines.get(String(ev.line))?.el.classList.remove("pending"); break;
+      case "notesDone": notesDone(ev); break;
     }
   };
   es.onerror = () => {
@@ -715,7 +820,7 @@ function updateForm() {
   const whisper = s.engine === "whisper", ja = s.locale.startsWith("ja");
   document.querySelectorAll("[data-needs]").forEach((el) => {
     const needs = el.dataset.needs.split(" ");
-    const ok = needs.every((n) => (n === "whisper" ? whisper : n === "ja" ? ja : n === "translate" ? !!s.translate : n === "assist" ? s.assist : true));
+    const ok = needs.every((n) => (n === "whisper" ? whisper : n === "ja" ? ja : n === "translate" ? !!s.translate : n === "assist" ? s.assist : n === "llm" ? s.translator === "llm" : true));
     el.classList.toggle("disabled", !ok);
     el.querySelectorAll("input, select").forEach((i) => (i.disabled = !ok));
   });
@@ -724,6 +829,9 @@ function updateForm() {
   $("llmModel").disabled = $("reasoningEffort").disabled = !usesLLM;
   $("keyWarning").hidden = server.hasLLMKey || !usesLLM;
   $("dirty").hidden = sameAsServer(s);
+  const count = s.prep.length;
+  $("prepCount").textContent = count > 6000 ? `${count.toLocaleString()} characters: only the first 6,000 are used` : count ? `${count.toLocaleString()} of 6,000 characters` : "";
+  $("termsBtn").disabled = !s.prep.trim() || !server.hasLLMKey;
 }
 function sameAsServer(s) {
   return server.settings && Object.keys(s).every((k) => s[k] === server.settings[k]);
@@ -751,7 +859,32 @@ $("applyBtn").onclick = async () => {
     $("applyBtn").disabled = false;
   }
 };
-$("defaultsBtn").onclick = () => fillForm({ ...server.defaults, vocabulary: $("vocabulary").value, about: $("about").value, input: "" });
+$("defaultsBtn").onclick = () => fillForm({ ...server.defaults, vocabulary: $("vocabulary").value, about: $("about").value, prep: $("prep").value, input: "" });
+$("prepBtn").onclick = () => {
+  document.body.classList.add("settings-open");
+  document.querySelector("aside").scrollTop = 0;
+  $("prep").focus();
+};
+$("termsBtn").onclick = async () => {
+  const button = $("termsBtn"), label = button.textContent;
+  button.disabled = true; button.textContent = "Looking for names and terms…";
+  try {
+    const r = await fetch("/api/terms", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ prep: $("prep").value }),
+    });
+    if (!r.ok) throw new Error(await r.text());
+    const term = (l) => l.split(/[=＝]/)[0].trim();
+    const have = new Set($("vocabulary").value.split("\n").map(term));
+    const added = (await r.json()).filter((t) => !have.has(term(t)));
+    $("vocabulary").value = [$("vocabulary").value.trimEnd(), ...added].filter(Boolean).join("\n");
+    $("termsResult").textContent = added.length ? "Added: " + added.join(", ") + ". Check them under Vocabulary, then apply." : "No new names or terms found.";
+  } catch (e) {
+    $("termsResult").textContent = "Couldn't look for terms: " + e.message;
+  } finally {
+    button.textContent = label;
+    updateForm();
+  }
+};
 $("settingsBtn").onclick = () => document.body.classList.toggle("settings-open");
 $("toggle").onclick = () => fetch(running ? "/api/stop" : "/api/start", { method: "POST", headers: { "Content-Type": "application/json" } });
 
@@ -782,6 +915,9 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "s") $("settingsBtn").click();
   if (e.key === "c") $("captionMode").click();
   if (e.key === "a") $("assistBtn").click();
+  if (e.key === "l") $("lostBtn").click();
+  if (e.key === "g") $("gistBtn").click();
+  if (e.key === "p") { e.preventDefault(); $("prepBtn").click(); }
 });
 
 loadSettings().then(connect);
