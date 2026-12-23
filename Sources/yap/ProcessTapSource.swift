@@ -18,8 +18,8 @@ enum AudioCapture: String, ExpressibleByArgument, CaseIterable {
 /// System audio captured with a Core Audio process tap.
 ///
 /// The tap mixes what every other process plays into one stream. It is read through a private
-/// aggregate device clocked by the default output device, which is rebuilt when the default output
-/// changes (headphones plugged in, AirPods connecting). Unlike ScreenCaptureKit this records no
+/// aggregate device, and both are rebuilt when the default output changes (headphones plugged in,
+/// AirPods connecting) or its sample rate does (a Bluetooth headset going into call mode). Unlike ScreenCaptureKit this records no
 /// video, so streaming services don't black out their picture, and it needs System Audio Recording
 /// permission rather than Screen Recording.
 final class ProcessTapAudioSource: LiveAudioSource, @unchecked Sendable {
@@ -29,29 +29,7 @@ final class ProcessTapAudioSource: LiveAudioSource, @unchecked Sendable {
         delegate = AudioStreamDelegate(targetFormat: format, onBuffer: onBuffer)
         self.notify = notify
 
-        // Leave out yap's own sound, as ScreenCaptureKit's excludesCurrentProcessAudio did
-        let own = (try? Self.processObject(for: getpid())).map { [$0] } ?? []
-        let description = format.channelCount == 1
-            ? CATapDescription(monoGlobalTapButExcludeProcesses: own)
-            : CATapDescription(stereoGlobalTapButExcludeProcesses: own)
-        description.name = "yap"
-        description.isPrivate = true
-        description.muteBehavior = .unmuted
-
-        var tap = AudioObjectID(kAudioObjectUnknown)
-        try check(AudioHardwareCreateProcessTap(description, &tap), "create the audio tap")
-        tapID = tap
-        do {
-            tapUID = try Self.string(tap, kAudioTapPropertyUID)
-            var streamDescription: AudioStreamBasicDescription = try Self.value(tap, kAudioTapPropertyFormat)
-            guard let tapFormat = AVAudioFormat(streamDescription: &streamDescription) else {
-                throw ListenError.noCompatibleAudioFormat
-            }
-            self.tapFormat = tapFormat
-        } catch {
-            AudioHardwareDestroyProcessTap(tap)
-            throw error
-        }
+        try createTap()
     }
 
     deinit {
@@ -66,7 +44,7 @@ final class ProcessTapAudioSource: LiveAudioSource, @unchecked Sendable {
         try control.sync {
             try startDevice()
             var address = Self.defaultOutputAddress
-            let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.outputDeviceChanged() }
+            let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.outputChanged() }
             if AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, control, listener) == noErr {
                 outputListener = listener
             }
@@ -82,12 +60,15 @@ final class ProcessTapAudioSource: LiveAudioSource, @unchecked Sendable {
                 AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, control, outputListener)
                 self.outputListener = nil
             }
+            stopWatchingRate()
             stopDevice()
         }
         delegate.stopSilencePadding()
     }
 
     // MARK: Private
+
+    private static let sampleRateAddress = address(kAudioDevicePropertyNominalSampleRate)
 
     private static let defaultOutputAddress = AudioObjectPropertyAddress(
         mSelector: kAudioHardwarePropertyDefaultOutputDevice,
@@ -111,15 +92,56 @@ final class ProcessTapAudioSource: LiveAudioSource, @unchecked Sendable {
     private var ioProcID: AudioDeviceIOProcID?
     private var outputListener: AudioObjectPropertyListenerBlock?
     private var stopped = false
+    /// The default output whose sample rate is watched, and the rate capture was started at.
+    private var watchedOutput = AudioObjectID(kAudioObjectUnknown)
+    private var watchedRate = 0.0
+    private var rateListener: AudioObjectPropertyListenerBlock?
+    /// Counts output changes, so that a burst of them leads to one rebuild.
+    private var outputChanges = 0
     // On `queue`
     private var silentSeconds = 0.0
     private var nextSilenceCheck = silenceCheckInterval
     private var warnedSilent = false
 
+    /// Creates the tap, in the format the system mixes in now. In `init`, then on `control`.
+    private func createTap() throws {
+        // Leave out yap's own sound, as ScreenCaptureKit's excludesCurrentProcessAudio did
+        let own = (try? Self.processObject(for: getpid())).map { [$0] } ?? []
+        let description = delegate.targetFormat.channelCount == 1
+            ? CATapDescription(monoGlobalTapButExcludeProcesses: own)
+            : CATapDescription(stereoGlobalTapButExcludeProcesses: own)
+        description.name = "yap"
+        description.isPrivate = true
+        description.muteBehavior = .unmuted
+
+        var tap = AudioObjectID(kAudioObjectUnknown)
+        try check(AudioHardwareCreateProcessTap(description, &tap), "create the audio tap")
+        tapID = tap
+        do {
+            tapUID = try Self.string(tap, kAudioTapPropertyUID)
+            var streamDescription: AudioStreamBasicDescription = try Self.value(tap, kAudioTapPropertyFormat)
+            guard let tapFormat = AVAudioFormat(streamDescription: &streamDescription) else {
+                throw ListenError.noCompatibleAudioFormat
+            }
+            self.tapFormat = tapFormat
+        } catch {
+            destroyTap()
+            throw error
+        }
+    }
+
+    /// On `control`, with the device stopped.
+    private func destroyTap() {
+        guard tapID != kAudioObjectUnknown else { return }
+        AudioHardwareDestroyProcessTap(tapID)
+        tapID = AudioObjectID(kAudioObjectUnknown)
+    }
+
     /// Creates the aggregate device for the current default output and starts reading the tap. On `control`.
     private func startDevice() throws {
         let outputID: AudioObjectID = try Self.value(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultOutputDevice)
-        let outputUID = try Self.string(outputID, kAudioDevicePropertyDeviceUID)
+        watchRate(of: outputID)
+        let outputUID = try Self.string(Self.clockDevice(for: outputID), kAudioDevicePropertyDeviceUID)
         let description: [String: Any] = [
             kAudioAggregateDeviceNameKey: "yap system audio",
             kAudioAggregateDeviceUIDKey: UUID().uuidString,
@@ -162,15 +184,81 @@ final class ProcessTapAudioSource: LiveAudioSource, @unchecked Sendable {
         aggregateID = AudioObjectID(kAudioObjectUnknown)
     }
 
-    /// The old output may be gone, and with it the clock the aggregate device ran on. On `control`.
-    private func outputDeviceChanged() {
-        guard !stopped else { return }
-        stopDevice()
-        do {
-            try startDevice()
-        } catch {
-            notify("System audio capture stopped when the sound output changed: \(error.localizedDescription)")
+    /// Rebuilds the capture once the output has settled: a headset changing mode reports several
+    /// changes in a row. On `control`.
+    private func outputChanged() {
+        outputChanges += 1
+        scheduleRebuild(for: outputChanges, attemptsLeft: 5)
+    }
+
+    private func scheduleRebuild(for change: Int, attemptsLeft: Int) {
+        control.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            guard let self, !stopped, change == outputChanges else { return }
+            // The old output may be gone, and with it the aggregate's clock. The tap keeps the format
+            // it was created with, so it is made anew too.
+            stopDevice()
+            destroyTap()
+            do {
+                try createTap()
+                try startDevice()
+            } catch {
+                if attemptsLeft > 1 {
+                    scheduleRebuild(for: change, attemptsLeft: attemptsLeft - 1)
+                } else {
+                    notify("System audio capture stopped when the sound output changed: \(error.localizedDescription)")
+                }
+            }
         }
+    }
+
+    /// Watches the sample rate of the default output `device`. On `control`.
+    private func watchRate(of device: AudioObjectID) {
+        watchedRate = (try? Self.value(device, kAudioDevicePropertyNominalSampleRate)) ?? 0
+        guard device != watchedOutput else { return }
+        stopWatchingRate()
+        var address = Self.sampleRateAddress
+        let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self, let rate: Double = try? Self.value(watchedOutput, kAudioDevicePropertyNominalSampleRate),
+                  rate != watchedRate else { return }
+            outputChanged()
+        }
+        if AudioObjectAddPropertyListenerBlock(device, &address, control, listener) == noErr {
+            watchedOutput = device
+            rateListener = listener
+        }
+    }
+
+    /// On `control`.
+    private func stopWatchingRate() {
+        guard let rateListener else { return }
+        var address = Self.sampleRateAddress
+        AudioObjectRemovePropertyListenerBlock(watchedOutput, &address, control, rateListener)
+        self.rateListener = nil
+        watchedOutput = AudioObjectID(kAudioObjectUnknown)
+    }
+
+    /// The device that clocks the aggregate: `output`, or the built-in speakers when `output` is a
+    /// Bluetooth device, whose clock changes with its mode. The tap hears every output either way.
+    private static func clockDevice(for output: AudioObjectID) -> AudioObjectID {
+        func transport(_ device: AudioObjectID) -> UInt32? { try? value(device, kAudioDevicePropertyTransportType) }
+        guard let type = transport(output),
+              type == kAudioDeviceTransportTypeBluetooth || type == kAudioDeviceTransportTypeBluetoothLE else { return output }
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        var list = address(kAudioHardwarePropertyDevices)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(system, &list, 0, nil, &size) == noErr, size > 0 else { return output }
+        var devices = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(system, &list, 0, nil, &size, &devices) == noErr else { return output }
+        return devices.first { device in
+            var streams = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyStreams,
+                mScope: kAudioObjectPropertyScopeOutput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var streamsSize: UInt32 = 0
+            return transport(device) == kAudioDeviceTransportTypeBuiltIn
+                && AudioObjectGetPropertyDataSize(device, &streams, 0, nil, &streamsSize) == noErr && streamsSize > 0
+        } ?? output
     }
 
     /// Copies the tap's samples out of the IOProc and converts them on `queue`. On `io`.
@@ -201,9 +289,10 @@ final class ProcessTapAudioSource: LiveAudioSource, @unchecked Sendable {
 
         nonisolated(unsafe) let buffer = copy
         let wasSilent = silent
+        let seconds = Double(frames) / tapFormat.sampleRate
         queue.async { [self] in
             delegate.deliver(buffer)
-            trackSilence(wasSilent, seconds: Double(frames) / tapFormat.sampleRate)
+            trackSilence(wasSilent, seconds: seconds)
         }
     }
 
