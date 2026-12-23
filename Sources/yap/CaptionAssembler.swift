@@ -176,7 +176,7 @@ final class CaptionAssembler {
             // The reading waits for the LLM when the LLM reads the line, or may correct it first
             let waitsForLLM = (translator?.corrects ?? false) || (translator?.reads ?? false)
             if !waitsForLLM, let reading = reading(of: text) {
-                let ruby = AlignedReading(text: text, reading: reading)?.ruby
+                let ruby = AlignedReading.checked(reading, of: text, pins: pins)?.ruby
                 sink.handle(.note(line: index, kind: .reading, text: reading, ruby: ruby))
             }
             guard let translator else { return }
@@ -186,7 +186,7 @@ final class CaptionAssembler {
             }
             if waitsForLLM, let reading = reading(of: result.text, llm: result.reading) {
                 let ruby = result.reading.flatMap { $0.text == result.text ? $0.ruby : nil }
-                    ?? AlignedReading(text: result.text, reading: reading)?.ruby
+                    ?? AlignedReading.checked(reading, of: result.text, pins: pins)?.ruby
                 sink.handle(.note(line: index, kind: .reading, text: reading, ruby: ruby))
             }
             if let translation = result.translation, !translation.isEmpty {
@@ -299,7 +299,7 @@ final class CaptionAssembler {
             llmReading = result.reading.flatMap { $0.text == result.text ? $0 : nil }
         }
         // The line's reading, as text output shows it: the LLM's, or else the dictionary's for the whole line
-        let lineReading = llmReading ?? reading(of: text).flatMap { AlignedReading(text: text, reading: $0) }
+        let lineReading = llmReading ?? (showsReading ? AlignedReading.dictionary(of: text, pins: pins) : nil)
         // Cut by character offsets (a time range of 0...count gives them back), then timed by the timeline.
         // A correction can change the line's length a little, so offsets are scaled to the heard line.
         let cues = splitCaption(text, start: 0, end: Double(text.count), maxLength: maxLength)
@@ -315,7 +315,7 @@ final class CaptionAssembler {
                 start: CMTime(seconds: timeline.time(atCharacter: cue.start * scale, startingCue: true), preferredTimescale: 1000),
                 end: CMTime(seconds: timeline.time(atCharacter: cue.end * scale, startingCue: false), preferredTimescale: 1000)
             )
-            let ruby = cueReading.flatMap { AlignedReading(text: cue.text, reading: $0)?.ruby }
+            let ruby = cueReading.flatMap { AlignedReading.checked($0, of: cue.text, pins: pins)?.ruby }
             sink.handle(.cue(Cue(timeRange: timeRange, text: cue.text, reading: cueReading, ruby: ruby, translation: translation)))
         }
     }

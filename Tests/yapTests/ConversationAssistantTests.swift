@@ -113,6 +113,17 @@ import Testing
         #expect(state.asks[1].replies[0].ruby == [["明日送", "あすおく"], ["ります。"]])
     }
 
+    @Test func textsLeftInJapaneseAreFound() {
+        let copied = "マイナ保険証とは、健康保険証として利用登録したマイナンバーカード。"
+        let reply = """
+        {"now": "マイナ保険証的登记", "add": ["\(copied)", "さくら银行将于3月关闭", "注册方法请参阅另附资料。"], "asks": [
+          {"line": 1, "kind": "question", "text": "是否已登记", "replies": [{"ja": "はい、もう登録しました。", "reading": "はい、もうとうろくしました。", "meaning": "是的，已登记。"}]}]}
+        """
+        #expect(Assistant.untranslated(in: reply, language: "zh-Hans") == [copied])
+        #expect(Assistant.untranslated(in: reply, language: "ja").isEmpty)
+        #expect(Assistant.untranslated(in: "{\"missed\": [\"\(copied)\"], \"now\": \"x\"}", language: "en") == [copied])
+    }
+
     @Test func missingPartsKeepTheState() throws {
         let old = Assistant.State(now: "a", points: [.init(id: 1, text: "old"), .init(id: 2, text: "三百(?)")], asks: [ask(3)])
         #expect(try Assistant.state(from: "{}", after: old, lines: []) == old)

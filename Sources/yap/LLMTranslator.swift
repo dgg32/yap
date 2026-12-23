@@ -261,7 +261,7 @@ final class LLMTranslator {
     /// nil if the line has no kanji or the dictionary's reading can't be lined up with it.
     nonisolated static func dictionaryReadings(of text: String, pins: [String: String] = [:]) -> String? {
         guard JapaneseReading.hasKanji(text),
-              let aligned = AlignedReading(text: text, reading: JapaneseReading.hiragana(text, pins: pins))
+              let aligned = AlignedReading.dictionary(of: text, pins: pins)
         else { return nil }
         var seen = Set<String>()
         let words = aligned.kanjiReadings.filter { seen.insert("\($0.text)=\($0.reading)").inserted }

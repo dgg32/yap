@@ -102,6 +102,7 @@ final class ConversationAssistant {
 
     private(set) var state = State()
     private let chat: LLMChat
+    private let language: String
     private let systemPrompt: String
     private let catchUpPrompt: String
     /// The lines of the last while and when they ended, corrected as corrections come in.
@@ -135,6 +136,7 @@ final class ConversationAssistant {
         notify: @escaping (String) -> Void, update: @escaping (State) -> Void
     ) {
         chat = LLMChat(config: config, timeout: 30)
+        self.language = language
         let background = MeetingPrep.prompt(prep, limit: MeetingPrep.limit)
         systemPrompt = Self.systemPrompt(language: language, about: about, vocabulary: vocabulary) + background
         catchUpPrompt = Self.catchUpPrompt(language: language, about: about, vocabulary: vocabulary) + background
@@ -216,7 +218,7 @@ final class ConversationAssistant {
         let lines = Self.catchUpLines(of: recent, at: .now)
         guard !lines.isEmpty || !live.isEmpty else { return nil }
         let user = Self.catchUpMessage(state: state, lines: lines, live: live)
-        return try Self.catchUp(from: await chat.reply(system: catchUpPrompt, user: user, json: true, temperature: 0))
+        return try Self.catchUp(from: await Self.reply(from: chat, system: catchUpPrompt, user: user, language: language))
     }
 
     static func catchUpLines(of recent: [(line: Line, time: Date)], at now: Date) -> [Line] {
@@ -277,10 +279,10 @@ final class ConversationAssistant {
         let corrected = corrections
         corrections = []
         let user = Self.userMessage(state: state, seen: seen, corrections: corrected, new: sending)
-        request = Task { [weak self, chat, systemPrompt] in
+        request = Task { [weak self, chat, systemPrompt, language] in
             let result: Result<String, Error>
             do {
-                result = .success(try await chat.reply(system: systemPrompt, user: user, json: true, temperature: 0))
+                result = .success(try await Self.reply(from: chat, system: systemPrompt, user: user, language: language))
             } catch {
                 result = .failure(error)
             }
@@ -316,7 +318,51 @@ final class ConversationAssistant {
         schedule()
     }
 
+    /// The model's reply. Now and then it copies a caption instead of putting it in the reader's
+    /// language; then it's asked once more.
+    nonisolated private static func reply(from chat: LLMChat, system: String, user: String, language: String) async throws -> String {
+        let first = try await chat.reply(system: system, user: user, json: true, temperature: 0)
+        let copied = untranslated(in: first, language: language)
+        guard !copied.isEmpty else { return first }
+        let again = user + "\n\nYou answered this before, but left these texts in Japanese:\n"
+            + copied.map { "- \($0)" }.joined(separator: "\n")
+            + "\nGive the whole reply again, with these in \(name(of: language))."
+        guard let second = try? await chat.reply(system: system, user: again, json: true, temperature: 0),
+              LLMChat.jsonObject(in: second) != nil,
+              untranslated(in: second, language: language).count < copied.count else { return first }
+        return second
+    }
+
+    /// The texts for the reader in a reply that are in Japanese rather than in `language`.
+    nonisolated static func untranslated(in content: String, language: String) -> [String] {
+        guard Locale.Language(identifier: language).languageCode != .japanese,
+              let object = LLMChat.jsonObject(in: content) else { return [] }
+        let asks = object["asks"] as? [[String: Any]] ?? []
+        var texts: [Any?] = [object["now"]]
+        texts += object["add"] as? [Any] ?? []
+        texts += object["missed"] as? [Any] ?? []
+        texts += (object["edit"] as? [[String: Any]] ?? []).map { $0["text"] }
+        texts += asks.map { $0["text"] }
+        texts += asks.flatMap { $0["replies"] as? [[String: Any]] ?? [] }.map { $0["meaning"] }
+        return texts.compactMap { $0 as? String }.filter(isJapanese)
+    }
+
+    /// Whether `text` is a Japanese sentence, not one in another language with a Japanese name in it
+    /// (さくら银行将于3月关闭). Told by its hiragana, which Japanese grammar can't do without.
+    nonisolated static func isJapanese(_ text: String) -> Bool {
+        let letters = text.unicodeScalars.filter(\.properties.isAlphabetic)
+        let hiragana = letters.filter { (0x3041 ... 0x3096).contains($0.value) }.count
+        return hiragana >= 4 && hiragana * 100 >= letters.count * 15
+    }
+
     // MARK: Prompt
+
+    /// Goes last, where the model minds it most.
+    nonisolated private static func languageRule(_ language: String, except: String = "") -> String {
+        let name = name(of: language)
+        return "Write every text in \(name)\(except). Never copy a Japanese sentence from the captions, not even a "
+            + "definition or a title: put it in \(name). Only names may stay in Japanese."
+    }
 
     /// Whether `text` sounds like it wants an answer. This only decides how soon the model looks at it;
     /// the model decides whether it is a question.
@@ -377,6 +423,7 @@ final class ConversationAssistant {
         "now": what is being talked about right now, in one short phrase, so that the next sentence makes sense.
         Use the background only to understand the lines. Don't mention the captions, or that something is unclear or \
         unfinished; leave out what can't be understood. Put "(?)" after a name, number or term that is likely misheard.
+        \(languageRule(language))
         Reply with JSON only: {"missed": ["..."], "now": "..."}
         """
     }
@@ -432,6 +479,7 @@ final class ConversationAssistant {
         against them: each point that still carries the misheard meaning is wrong and must be in "edit", even if \
         you also correct an ask about it. If a correction changes what an open ask asks, give that ask again in "asks" \
         with the same line number, and don't close it.
+        \(languageRule(language, except: ", except \"ja\" and \"reading\""))
         Reply with JSON only: {"now": "...", "add": ["..."], "edit": [{"point": "P3", "text": "..."}], "asks": [{"line": 12, "kind": "question", \
         "text": "...", "replies": [{"ja": "...", "reading": "...", "meaning": "..."}]}], "closed": []}
         """
@@ -523,7 +571,7 @@ final class ConversationAssistant {
             }.joined(separator: [[blank]])).filter { $0 != [""] }
         }
         let aligned = AlignedReading.checked(reading, of: text, pins: pins)
-            ?? AlignedReading(text: text, reading: JapaneseReading.hiragana(text, pins: pins))
+            ?? AlignedReading.dictionary(of: text, pins: pins)
         return aligned?.ruby
     }
 }

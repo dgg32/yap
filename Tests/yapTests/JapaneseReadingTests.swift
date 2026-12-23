@@ -79,6 +79,16 @@ import Testing
         #expect(AlignedReading(text: "一九五〇年", reading: "せんきゅうひゃくごじゅうねん") != nil)
     }
 
+    @Test func kanaInsideAReadingIsNotTakenForAParticle() throws {
+        let text = "確認に少しお時間をいただけますか。", reading = "かくにんにすこしおじかんをいただけますか。"
+        let expected = ["かくにん", "すこ", "じかん"]
+        #expect(try #require(AlignedReading.checked(reading, of: text)).kanjiReadings.map(\.reading) == expected)
+        #expect(try #require(AlignedReading.dictionary(of: text)).kanjiReadings.map(\.reading) == expected)
+        // A run made of several words
+        let long = try #require(AlignedReading.dictionary(of: "健康保険証の確認に行く"))
+        #expect(long.kanjiReadings.map(\.reading) == ["けんこうほけんしょう", "かくにん", "い"])
+    }
+
     @Test func cueGetsTheReadingOfItsCharacters() throws {
         let aligned = try #require(AlignedReading(text: "派遣の方が来た。", reading: "はけんのかたがきた。"))
         #expect(aligned.reading(ofCharacters: 0..<3) == "はけんの")

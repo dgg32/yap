@@ -11,14 +11,19 @@ enum JapaneseReading {
     /// The reading of `text`. `pins` maps terms to their reading in hiragana; the longest pinned term
     /// at each position is read as pinned, and the rest goes to the tokenizer.
     static func hiragana(_ text: String, pins: [String: String] = [:]) -> String {
+        words(text, pins: pins).map(\.reading).joined()
+    }
+
+    /// `text` cut into words, each with its reading, as `hiragana` reads it.
+    static func words(_ text: String, pins: [String: String] = [:]) -> [(text: String, reading: String)] {
         guard !pins.isEmpty else { return tokenized(text) }
         let terms = pins.keys.filter { !$0.isEmpty }.sorted { $0.count > $1.count }
-        var result = ""
+        var result: [(text: String, reading: String)] = []
         var plain = ""
         var rest = Substring(text)
         while !rest.isEmpty {
             if let term = terms.first(where: { rest.hasPrefix($0) }), let reading = pins[term] {
-                result += tokenized(plain) + reading
+                result += tokenized(plain) + [(term, reading)]
                 plain = ""
                 rest = rest.dropFirst(term.count)
             } else {
@@ -28,8 +33,8 @@ enum JapaneseReading {
         return result + tokenized(plain)
     }
 
-    private static func tokenized(_ text: String) -> String {
-        guard !text.isEmpty else { return "" }
+    private static func tokenized(_ text: String) -> [(text: String, reading: String)] {
+        guard !text.isEmpty else { return [] }
         let string = text as NSString
         let tokenizer = CFStringTokenizerCreate(
             nil,
@@ -38,24 +43,28 @@ enum JapaneseReading {
             kCFStringTokenizerUnitWordBoundary,
             Locale(identifier: "ja") as CFLocale
         )
-        var result = ""
+        var result: [(text: String, reading: String)] = []
+        func keep(_ text: String) {
+            if !text.isEmpty { result.append((text, text)) }
+        }
         var position = 0
         while !CFStringTokenizerAdvanceToNextToken(tokenizer).isEmpty {
             let range = CFStringTokenizerGetCurrentTokenRange(tokenizer)
-            result += string.substring(with: NSRange(location: position, length: range.location - position))
+            keep(string.substring(with: NSRange(location: position, length: range.location - position)))
             let word = string.substring(with: NSRange(location: range.location, length: range.length))
             // The tokenizer gives readings in romaji; turn them back into kana
             if hasKanji(word),
                let latin = CFStringTokenizerCopyCurrentTokenAttribute(tokenizer, kCFStringTokenizerAttributeLatinTranscription) as? String {
                 let reading = NSMutableString(string: latin)
                 CFStringTransform(reading, nil, kCFStringTransformLatinHiragana, false)
-                result += reading as String
+                result.append((word, reading as String))
             } else {
-                result += word
+                keep(word)
             }
             position = range.location + range.length
         }
-        return result + string.substring(from: position)
+        keep(string.substring(from: position))
+        return result
     }
 
     /// True when `text` contains kanji (including 々), so its reading differs from how it's written.
@@ -119,8 +128,35 @@ struct AlignedReading: Equatable {
     /// `reading` (the LLM's) lined up with `text` and with the dictionary's reading of it, or nil if it
     /// isn't a reading of `text`.
     static func checked(_ reading: String, of text: String, pins: [String: String] = [:]) -> AlignedReading? {
-        let dictionary = AlignedReading(text: text, reading: JapaneseReading.hiragana(text, pins: pins))
-        return AlignedReading(text: text, reading: reading, guide: dictionary?.kanjiReadings.map(\.reading))
+        AlignedReading(text: text, reading: reading, guide: dictionary(of: text, pins: pins)?.kanjiReadings.map(\.reading))
+    }
+
+    /// The dictionary's reading of `text`, lined up with it word by word. Over a whole line the split
+    /// can go wrong: 確認に少し has two に in its reading, and became 確認=かく, 少=んにすこ.
+    static func dictionary(of text: String, pins: [String: String] = [:]) -> AlignedReading? {
+        let words = JapaneseReading.words(text, pins: pins)
+        let reading = words.map(\.reading).joined()
+        guard let line = AlignedReading(text: text, reading: reading) else { return nil }
+        var split: [(offset: Int, reading: String)] = []
+        var offset = 0
+        for word in words {
+            guard let aligned = AlignedReading(text: word.text, reading: word.reading) else { return line }
+            for piece in aligned.pieces {
+                split.append((offset, piece.reading))
+                offset += piece.text.count
+            }
+        }
+        // A run of the line can span words (健康保険証)
+        var guide: [String] = []
+        var start = 0
+        for piece in line.pieces {
+            let end = start + piece.text.count
+            if piece.isKanji {
+                guide.append(split.filter { (start ..< end).contains($0.offset) }.map(\.reading).joined())
+            }
+            start = end
+        }
+        return AlignedReading(text: text, reading: reading, guide: guide) ?? line
     }
 
     /// Lines up `reading` with `text`, or nil if `reading` isn't a reading of it: everything outside

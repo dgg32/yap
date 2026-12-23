@@ -144,6 +144,8 @@ body:not(.assists) #assistBtn, body:not(.assists) #lostBtn { display: none; }
 .ask .top button { font-size: 12px; font-weight: 400; padding: 2px 8px; color: var(--text); }
 .ask .what { font-size: 16px; font-weight: 600; margin: 6px 0 2px; }
 .reply { border-top: 1px solid var(--line); padding-top: 6px; margin-top: 8px; }
+.could { font-size: 13px; color: var(--muted); margin-top: 8px; }
+.could + .reply { border-top: 0; padding-top: 0; margin-top: 0; }
 .reply .say { font-size: 18px; line-height: 1.9; }
 .reply rt { font-size: .55em; color: var(--ruby); }
 body.no-ruby .reply rt { display: none; }
@@ -643,7 +645,9 @@ function renderAssist(ev) {
     };
     top.append(node("span", "", a.kind === "request" ? "Request" : "Question"), show, done);
     const what = node("div", "what", a.text); what.lang = lang;
-    card.append(top, what, ...a.replies.map((r) => {
+    card.append(top, what);
+    if (a.replies.length) card.append(node("div", "could", "You could say:"));
+    card.append(...a.replies.map((r) => {
       const reply = node("div", "reply");
       const say = node("div", "say"); say.lang = "ja";
       say.append(...(r.ruby ? rubyNodes(r.ruby) : [r.text]));
