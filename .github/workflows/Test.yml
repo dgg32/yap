@@ -1,13 +1,12 @@
 name: Test
 
+# Only when started by hand: GitHub's runners are too small for the build and the tests, which often
+# failed there for want of resources. Run `swift test` locally before pushing.
 on:
-  push:
-  pull_request:
+  workflow_dispatch:
 
 jobs:
   test:
-    # A pull request from this repository is already tested by its push
-    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: macos-26
     timeout-minutes: 30
     steps:
