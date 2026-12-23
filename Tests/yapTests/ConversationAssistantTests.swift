@@ -37,6 +37,37 @@ import Testing
         #expect(assistant.waiting.map(\.text) == ["更生の話です。", "公正はどうですか。"])
     }
 
+    @Test func endingTakesTheLinesStillWaitingForNotes() {
+        let config = LLMTranslator.Config(apiKey: "x", baseURL: URL(string: "http://127.0.0.1:9")!, model: "m", reasoningEffort: "low")
+        let assistant = Assistant(config: config, language: "en", notify: { _ in }, update: { _ in })
+        defer { assistant.cancel() }
+        assistant.handle(.line(id: 1, text: "予算の話です。"))
+        #expect(assistant.waiting.isEmpty)
+        assistant.finish()
+        #expect(assistant.waiting.map(\.id) == [1])
+        // Notes that still come don't add it again
+        assistant.handle(.notesDone(line: 1))
+        #expect(assistant.waiting.map(\.id) == [1])
+    }
+
+    /// AS1: a backlog longer than one request takes used to lose its oldest lines.
+    @Test func longBacklogIsSentFromTheFrontAndNothingIsLost() async throws {
+        let config = LLMTranslator.Config(apiKey: "x", baseURL: URL(string: "http://127.0.0.1:9")!, model: "m", reasoningEffort: "low")
+        var failed = false
+        let assistant = Assistant(config: config, language: "en", notify: { _ in failed = true }, update: { _ in })
+        defer { assistant.cancel() }
+        for id in 1...80 {
+            assistant.handle(.line(id: id, text: "予算の話です。"))
+            assistant.handle(.notesDone(line: id))
+        }
+        assistant.send()
+        #expect(assistant.waiting.map(\.id) == Array(61...80))
+        // The request fails: its lines go back in front of the rest
+        for _ in 0..<500 where !failed { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(failed)
+        #expect(assistant.waiting.map(\.id) == Array(1...80))
+    }
+
     @Test func lateCorrectionIsToldToTheModel() async throws {
         // Nothing listens on port 9, so the request fails and the line waits again, corrected
         let config = LLMTranslator.Config(apiKey: "x", baseURL: URL(string: "http://127.0.0.1:9")!, model: "m", reasoningEffort: "low")

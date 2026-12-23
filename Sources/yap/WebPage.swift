@@ -467,7 +467,7 @@ function startSession(ev) {
   }
   const head = document.createElement("div");
   head.className = "session-head";
-  head.textContent = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) + " · " + summary(ev.settings);
+  head.textContent = new Date(ev.started * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) + " · " + summary(ev.settings);
   el.append(head);
   session.el = el;
   liveEl.lang = ev.settings.locale;
@@ -610,6 +610,7 @@ $("lostBtn").onclick = async () => {
     list.lang = now.lang = lang;
     list.append(...recap.missed.map((m) => node("li", "", m)));
     const time = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    if (!recap.missed.length && !recap.now) { showRecap("Nothing important was said just now."); return; }
     showRecap("Last 2 minutes · " + time, list, ...(recap.now ? [now] : []));
   } catch (e) {
     if (asked === session.id) showRecap("Couldn't catch you up", node("div", "waiting", e.message));
@@ -734,6 +735,7 @@ function addLog(text) {
 // ---------- Events ----------
 function connect() {
   const es = new EventSource("/events");
+  es.onopen = () => { $("logs").textContent = ""; }; // The latest messages are sent again on a reconnect
   es.onmessage = (e) => {
     const ev = JSON.parse(e.data);
     switch (ev.type) {
@@ -858,16 +860,20 @@ $("exportBtn").onclick = () => {
   const blob = new Blob([lines.join("\n")], { type: "text/plain" });
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
-  a.download = "yap-" + new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-") + ".txt";
+  const now = new Date(), local = new Date(now - now.getTimezoneOffset() * 60000);
+  a.download = "yap-" + local.toISOString().slice(0, 16).replace(/[:T]/g, "-") + ".txt";
   a.click();
 };
 
 document.addEventListener("keydown", (e) => {
   if (e.target.matches("input, textarea, select") || e.metaKey || e.ctrlKey) return;
-  if (e.key === "s") $("settingsBtn").click();
-  if (e.key === "c") $("captionMode").click();
-  if (e.key === "a") $("assistBtn").click();
-  if (e.key === "l") $("lostBtn").click();
+  const key = e.key.toLowerCase(); // Caps Lock
+  if (key === "s") $("settingsBtn").click();
+  if (key === "c") $("captionMode").click();
+  // Their buttons are hidden when the conversation isn't followed
+  if (!document.body.classList.contains("assists")) return;
+  if (key === "a") $("assistBtn").click();
+  if (key === "l") $("lostBtn").click();
 });
 
 loadSettings().then(connect);

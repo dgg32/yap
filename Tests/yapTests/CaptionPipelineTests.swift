@@ -119,6 +119,12 @@ final class RecordingSink: CaptionSink {
 }
 
 @Suite struct WebSettingsTests {
+    @Test func clearedWhisperModelMeansTheDefault() throws {
+        var settings = WebSettings()
+        settings.whisperModel = " "
+        #expect(try Listen.parse(settings.listenArguments()).whisperModel == WebSettings().whisperModel)
+    }
+
     /// `yap web` runs captioning with `Listen.parse` on these arguments, so they must stay valid options.
     @Test func defaultSettingsParseAsListenOptions() throws {
         let listen = try Listen.parse(WebSettings().listenArguments())

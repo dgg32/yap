@@ -266,7 +266,14 @@ struct Listen: AsyncParsableCommand {
                 let text = String(result.text.characters)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !text.isEmpty else { continue }
-                sink.handle(result.isFinal ? line.appendFinal(text, endsLine: true) : line.showTentative(text))
+                guard result.isFinal else {
+                    sink.handle(line.showTentative(text))
+                    continue
+                }
+                let event = line.appendFinal(text, endsLine: true)
+                sink.handle(event)
+                // This engine adds no notes, and the assistant waits for a line's before it reads the line
+                if case let .line(id, _) = event { sink.handle(.notesDone(line: id)) }
             }
         } else {
             let includeWords = wordTimestamps

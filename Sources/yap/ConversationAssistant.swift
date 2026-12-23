@@ -79,7 +79,8 @@ final class ConversationAssistant {
     static let contextLines = 12
     /// How many of the latest points go with each request. Older ones stay on the page.
     nonisolated static let contextPoints = 40
-    /// The most new lines in one request. More only pile up when requests keep failing.
+    /// The most new lines in one request. More can pile up while a request is slow or requests keep
+    /// failing; they go with the ones after it, oldest first.
     static let maxNewLines = 60
     nonisolated static let maxAsks = 5
     /// After a line that sounds like a question, wait this long for the rest of it.
@@ -194,6 +195,10 @@ final class ConversationAssistant {
     /// The captions ended: sends what's left.
     func finish() {
         finishing = true
+        live = ""
+        // No more notes to wait for, if captioning failed before they came
+        waiting += open.sorted { $0.key < $1.key }.map { Line(id: $0.key, text: $0.value) }
+        open = [:]
         schedule()
     }
 
@@ -267,8 +272,8 @@ final class ConversationAssistant {
         timer = nil
         due = nil
         guard !cancelled, request == nil, !(waiting.isEmpty && corrections.isEmpty) else { return }
-        sending = Array(waiting.suffix(Self.maxNewLines))
-        waiting = []
+        sending = Array(waiting.prefix(Self.maxNewLines))
+        waiting.removeFirst(sending.count)
         let corrected = corrections
         corrections = []
         let user = Self.userMessage(state: state, seen: seen, corrections: corrected, new: sending)

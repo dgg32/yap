@@ -43,9 +43,13 @@ struct Web: AsyncParsableCommand {
 
         // Ctrl+C: stop captioning before exiting, so the last line is finished
         signal(SIGINT, SIG_IGN)
+        var interrupted = false
         let interrupt = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
         interrupt.setEventHandler {
             MainActor.assumeIsolated {
+                // Stopping can take long, such as while a model loads: a second Ctrl+C doesn't wait for it
+                if interrupted { Foundation.exit(130) }
+                interrupted = true
                 _ = Task {
                     await session.stop()
                     Foundation.exit(0)
@@ -144,7 +148,9 @@ struct WebSettings: Codable, Equatable {
     func listenArguments() throws -> [String] {
         var args = ["-l", locale, "--engine", engine]
         if engine == "whisper" {
-            args += ["--whisper-model", whisperModel, "--vad", vad]
+            // A cleared field means the default, not a model without a name
+            let model = whisperModel.trimmingCharacters(in: .whitespaces)
+            args += ["--whisper-model", model.isEmpty ? WebSettings().whisperModel : model, "--vad", vad]
             if !preview { args.append("--no-preview") }
             if !translate.isEmpty { args += ["--translate", translate, "--translator", translator] }
             if correct, isJapanese { args.append("--correct") }
@@ -205,6 +211,7 @@ final class CaptionSession {
     /// The assistant's latest summary and questions, as JSON. Each one replaces the one before.
     private var assist: String?
     private var sessionID = ""
+    private var sessionStarted = Date.now
     /// The current session's events, as JSON, except the transient `live` ones.
     private var history: [String] = []
     private var live: String?
@@ -285,10 +292,13 @@ final class CaptionSession {
 
     private func sessionEvent() -> String {
         let settingsJSON = (try? JSONSerialization.jsonObject(with: JSONEncoder().encode(settings))) ?? [:]
-        return json(["type": "session", "id": sessionID, "settings": settingsJSON])
+        let started = Int(sessionStarted.timeIntervalSince1970)
+        return json(["type": "session", "id": sessionID, "started": started, "settings": settingsJSON])
     }
 
     private func setState(_ name: String, _ message: String? = nil) {
+        // Words cut off by the stop never become a line, so a page that connects later shouldn't show them
+        if name == "stopped" { live = nil }
         state = ["type": "state", "state": name]
         if let message { state["message"] = message }
         broadcast(json(state))
@@ -306,6 +316,7 @@ final class CaptionSession {
     private func launch() {
         guard run == nil else { return }
         sessionID = UUID().uuidString
+        sessionStarted = .now
         history = []
         live = nil
         assistant?.cancel()
@@ -420,6 +431,8 @@ final class CaptionSession {
         assistant?.handle(event)
         switch event {
         case .listening:
+            // Not when it was stopped while it was still starting
+            guard run?.id == id else { return }
             setState("listening", settings.input.isEmpty ? "Listening to system audio." : "Playing the file.")
         case .live:
             guard let json = EventStreamSink.json(for: event) else { return }
@@ -436,7 +449,8 @@ final class CaptionSession {
 
     /// What the reader missed in the last two minutes, as JSON; nil if nothing was said yet.
     func catchUp() async throws -> Data? {
-        guard let assistant, let result = try await assistant.catchUp() else { return nil }
+        guard let assistant else { throw WebError.noAssistant }
+        guard let result = try await assistant.catchUp() else { return nil }
         return try JSONEncoder().encode(result)
     }
 
@@ -577,11 +591,13 @@ final class WebServer {
 enum WebError: Error, LocalizedError {
     case badPort(Int)
     case portInUse(Int)
+    case noAssistant
 
     var errorDescription: String? {
         switch self {
         case let .badPort(port): "Can't listen on port \(port)."
         case let .portInUse(port): "Port \(port) is in use, perhaps by another yap web. Use --port to pick another."
+        case .noAssistant: "The conversation isn't being followed. That needs OPENCODE_API_KEY in ~/.config/yap/.env."
         }
     }
 }
@@ -605,6 +621,8 @@ final class HTTPConnection {
     /// Keeps the connection alive until it closes.
     private var retainSelf: HTTPConnection?
     private var session: CaptionSession?
+    /// A connection carries one request; what comes after its answer is ignored.
+    private var answered = false
 
     init(connection: NWConnection, server: WebServer) {
         self.connection = connection
@@ -629,8 +647,8 @@ final class HTTPConnection {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                if let data { self.buffer.append(data) }
-                if self.session == nil, let request = self.parse() {
+                if let data, !self.answered { self.buffer.append(data) }
+                if !self.answered, let request = self.parse() {
                     self.server.handle(request, on: self)
                 }
                 if isComplete || error != nil {
@@ -660,6 +678,10 @@ final class HTTPConnection {
             headers[line[..<colon].lowercased()] = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
         }
         let length = Int(headers["content-length"] ?? "0") ?? 0
+        guard length >= 0 else {
+            respond(status: "400 Bad Request", type: "text/plain", body: Data())
+            return nil
+        }
         guard length <= 1_000_000 else {
             respond(status: "413 Payload Too Large", type: "text/plain", body: Data())
             return nil
@@ -673,6 +695,7 @@ final class HTTPConnection {
     }
 
     func respond(status: String, type: String, body: Data) {
+        answered = true
         var head = "HTTP/1.1 \(status)\r\nContent-Type: \(type)\r\nContent-Length: \(body.count)\r\n"
         head += "Cache-Control: no-store\r\nConnection: close\r\n\r\n"
         connection.send(content: Data(head.utf8) + body, completion: .contentProcessed { [connection] _ in
@@ -681,6 +704,7 @@ final class HTTPConnection {
     }
 
     func startEventStream(session: CaptionSession) {
+        answered = true
         self.session = session
         let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: keep-alive\r\n\r\nretry: 1000\n\n"
         connection.send(content: Data(head.utf8), completion: .idempotent)

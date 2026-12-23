@@ -36,6 +36,46 @@ import Testing
         #expect(preview.settle("", from: 0, to: 1.6, mayWait: true).fallback == "この銀行です。")
     }
 
+    /// R16: the same when the sentence is in two final results and the cut falls between them.
+    @Test func fallbackCutBetweenFinalsOfOneSentenceWaits() {
+        var preview = PreviewText()
+        preview.update(timed([("みま", 10, 10.4)]), isFinal: true)
+        preview.update(timed([("せん", 10.4, 10.8), ("。", -1, 0)]), isFinal: true)
+        #expect(preview.settle("", from: 9.9, to: 10.4, mayWait: true).waits)
+        #expect(preview.settle("", from: 9.9, to: 10.9, mayWait: true).fallback == "みません。")
+    }
+
+    @Test func fallbackBetweenSeparateUtterancesDoesNotWait() {
+        // A pause between them, though Apple wrote no punctuation
+        var preview = PreviewText()
+        preview.update(timed([("人が多い", 10, 11)]), isFinal: true)
+        preview.update(timed([("それ詳しく", 11.6, 12.4)]), isFinal: true)
+        #expect(preview.settle("", from: 9.9, to: 11.3, mayWait: true).fallback == "人が多い")
+        // Or punctuation, without a pause
+        preview = PreviewText()
+        preview.update(timed([("はい", 10, 10.4), ("。", -1, 0)]), isFinal: true)
+        preview.update(timed([("それで", 10.4, 11)]), isFinal: true)
+        #expect(preview.settle("", from: 9.9, to: 10.4, mayWait: true).fallback == "はい。")
+    }
+
+    /// R17, seen on VIVANT ep01: the audio of Whisper's line ran into the next utterance, whose first
+    /// words were hidden with it.
+    @Test func liveWordsAfterWhispersLineAreKept() {
+        var preview = PreviewText()
+        preview.update(timed([("そこに", 162, 162.6), ("ありますよね", 162.6, 163.2), ("。", -1, 0)]), isFinal: true)
+        preview.update(volatile("すみません", 164.4, 165.29), isFinal: false)
+        #expect(preview.settle("そこにありますよね?", from: 161, to: 164.87, mayWait: true).fallback == nil)
+        #expect(preview.text(after: 164.87) == "すみません")
+        #expect(preview.settle("", from: 164.87, to: 166.2, mayWait: true).fallback == "すみません")
+
+        // Where Whisper's line does go on into the live words, they're cut as before
+        preview = PreviewText()
+        preview.update(timed([("そこにありますよね", 162, 163.2), ("。", -1, 0)]), isFinal: true)
+        preview.update(volatile("すみません行きましょう", 163.4, 165.6), isFinal: false)
+        _ = preview.settle("そこにありますよね。すみません", from: 161, to: 164.4)
+        #expect(preview.text(after: 164.4) == "行きましょう")
+    }
+
     @Test func volatileTextIsCutWhereWhisperEnds() {
         var preview = PreviewText()
         preview.update(volatile("あなたは冥王ハーデス。私に何の用です", 0, 4), isFinal: false)

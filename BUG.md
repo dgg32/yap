@@ -28,6 +28,15 @@ Rounds so far:
 * **16** (the same day): a space between the Japanese pieces of a line (C9); W1, a lost first word.
 * **17** (the same day): a read-through of rounds 14–16, run on ep01 and clip1, which found W2, W3, R15,
   V3, V4, E9, C12 and C13. **18** (the same day) fixed all eight.
+* **19** (2026-12-23): a read-through of `yap web`, the conversation assistant and the meeting prep, all
+  newer than round 18. Fixed the same day: with Apple's engine the assistant only got lines that sounded
+  like questions (no `notesDone`); a negative `Content-Length` crashed the server; "I'm lost" without an
+  API key said nothing had been said; and smaller faults on the page and when stopping.
+* **20** (the same day): a bug hunt and an optimization pass over rounds 18–19's assistant and `settle`
+  changes. Found R16 (the R15 wait misses a cut between two final results) and AS1 (the assistant
+  drops lines past 60 in its backlog). Measured: prompt caching works now on `gpt-6-luna` (E2's premise
+  is out of date), the assistant's `reading` output, and live latency (all in Checked, below).
+* **21** (the same day): fixed R16, AS1 and R17, which was the real cause of the 「せん」 blamed on R16.
 
 This file lists what is **still open**, then a one-line record of what was fixed, then what was
 checked and is *not* a bug. The full write-ups of fixed findings, with their measurements, are in git
@@ -84,6 +93,9 @@ from a language other than the one being recognised. Fine until someone asks for
 
 | ID | Round | Was | Fix |
 |---|---|---|---|
+| R16 | 21 | The R15 wait only looked inside one final result, so a fallback cut between two finals of one sentence came out as a fragment (「みま」, 「せん」) | `PreviewText.settle` also waits when the cut falls between two finals with no punctuation there and less than 0.3 s between them. Joining the finals' text without looking at the time, as round 20 suggested, would have made separate utterances wait for each other: on ep01 and ep02, the finals without punctuation between them were 0.48 s apart or more (「…多い」, 「それ…」). ep01 in replay, before and after: the same decision for all 305 cuts with the same input. |
+| R17 | 21 | Live, the audio of a Whisper line can run into the next utterance. The first live words of that one were hidden as if the line had covered them: on ep01 at 2×, 「すみま」 was lost and 「せん」 became a line (round 20 took this for R16) | Where Whisper's last three letters end Apple's final text and don't appear in the live text near the cut, `PreviewText.settle` leaves the live text alone. The same run now gives 「すみません」. |
+| AS1 | 21 | With more than 60 lines waiting, the assistant sent the newest 60 and dropped the rest for good | `send()` takes the oldest 60 and leaves the rest for the next request. Tested with 80 lines and a failing request: all 80 are kept, in order. |
 | W2 | 18 | Round 16's lead-in brought overlapping subtitle cues back: the next utterance's audio starts in the pause, while the decode before it runs 0.2 s past the pause's start, so Whisper could time a line to start before the last one ended (67 of 469 cues on ten VIVANT clips) | `CaptionAssembler.commit` starts each line where the last one written ended at the earliest. 0 of 415 overlap on the same clips. |
 | W3 | 18 | With the lead-in, the silence path committed 0.3 s of audio it kept for the next utterance and then decoded again, so a fallback there could be repeated | It commits up to the audio it drops (`end - max(0.3 s, leadIn)`). |
 | R15 | 18 | In `--replay` Apple's text is all final, so the L9 wait never applied and a fallback was cut at the commit boundary, often mid-word (nine in pieces on ep01, where live gave three whole) | `PreviewText.settle` also waits when a final result goes on past the cut with no punctuation there, which live captioning gets too. ep01: four fallbacks, mostly whole. Ten VIVANT clips in replay with W1–W3: CER 14.9 % → 14.4 %, reading CER 11.2 % → 10.7 %. |
@@ -295,7 +307,8 @@ Recorded so they aren't re-investigated.
   (`cached_tokens: 0` on repeat requests in one session), so the ~250-token instructions are paid
   for on every line. But that is about $0.00004 per line at list price, roughly 5 cents per hour of
   dialogue, and billed against the OpenCode Go allowance. Shortening the instructions risks the
-  correction behaviour, which was tuned on them.
+  correction behaviour, which was tuned on them. (Round 20: caching does work on `gpt-6-luna` now, and
+  prompt size doesn't drive latency anyway — see the round 20 measurements below. The decision stands.)
 * **Round 10 — a slow first line after a rebuild is macOS, not yap.** The first run of a freshly
   built binary gave the first line 2.5–4.6 s, with or without the LLM (2.48 s without, then 1.13 s
   on the next run of the same binary). Measure latency on a second run.
@@ -365,7 +378,44 @@ Recorded so they aren't re-investigated.
   `--vocabulary seiya.txt`: 31 lines, median 1.16 s after speech ended, worst 1.69 s, every
   speculative decode used (round 8, whole 62-token list: 1.74–1.86 s; without a list: 0.96–1.16 s).
 * **Round 17 — the L9 wait works live.** On ep01 at `--input-speed 2` the three fallbacks came out
-  whole, where replay cut nine into pieces (R15, fixed in round 18).
+  whole, where replay cut nine into pieces (R15, fixed in round 18). (The pre-R15 build: round 20 saw a
+  fragment there again for a different reason, R17, fixed in round 21.)
+* **Round 20, measured (2026-12-23, `gpt-6-luna` via OpenCode Go, `reasoning_effort: low`):**
+  * *Prompt caching works now.* The assistant's request (8 603 prompt tokens with a 6 000-character
+    prep) reported `cached_tokens` 8 600 on repeats and the line translator's (2 583 tokens) 2 580 —
+    and caching held with a fresh `x-opencode-session` header too. Round 10's "`cached_tokens: 0`"
+    doesn't hold for this model.
+  * *Prompt size isn't a latency cost; output length is.* With `max_tokens: 1`, the 8 603-token
+    assistant prompt took 0.90–0.92 s on a cold prefix and 0.91–1.06 s cached (per-line prompt:
+    0.82–0.91 s either way). With output unbounded, five identical assistant requests produced
+    354–1 033 completion tokens and took 3.4–6.2 s, and another three produced 244–865 tokens (2.5–5.8 s).
+    So shrinking `systemPrompt` buys nothing on latency; cutting what the model *writes* does, at roughly
+    180 tokens/s. (`prompt_tokens` of a steady-state assistant request: 8 603 with a 6 000-character
+    prep, of which 5 563 characters are yap's instructions and the rest the prep; the per-line system
+    prompt is 4 679 characters with a 2 000-character `--context` prep and a 30-term vocabulary.)
+  * *The assistant's `reading` for replies: a small saving, safe to compute locally — not adopted here.*
+    `ruby(of:…)` already falls back to the dictionary's reading with pins when the model's `reading` is
+    missing or doesn't fit. On 17 replies the model actually produced, computing the ruby that way gave
+    exactly the model's ruby 17 times (≈2 ms per reply). In an A/B of five identical requests each (same
+    session, temperature 0), leaving `reading` out of the prompt gave mean 592 completion tokens and
+    4.40 s, against 751 and 4.98 s with it (medians 647 / 4.40 s against 804 / 5.02 s). The spread is
+    wide, so treat ~20 % fewer output tokens and ~0.6 s per request as indicative, and check names
+    (e.g. 乃木) before adopting — the local pass read all sampled lines right but 17 is a small sample.
+  * *The filter hot paths are still cheap.* Debug build, 200 repetitions each: `VocabularySelection
+    .terms(heardIn:)` on a 39-character heard text with the 30-term VIVANT list 3.6 ms per decode (the
+    most expensive of them, because round 18's two-kana match tokenizes each word again), `unreliability`
+    0.21 ms, `isLikelyHallucination` 24 µs, `isNearDuplicate` 30 µs. Per decode, not per line: nothing
+    to gain here.
+  * *Live latency and cue overlaps are where round 17 left them.* clip1 in real time with
+    `--vocabulary seiya.txt` (this build): 31 lines, median 1.15 s after speech ended, worst 2.10 s
+    (round 17: 1.16 s, 1.69 s), 0 overlapping cue pairs (round 17: 4). CER on one run each: clip1
+    8.7 % against 7.7 %, ep01 at `--input-speed 2` with `vivant.txt` 20.5 % against 20.9 % (reading CER
+    16.3 % against 16.2 %). All within run-to-run noise, so the R15 and W3 live changes are still not
+    properly measured on live CER.
+* **Round 21 — run one Whisper replay at a time.** Of two started together, one hung for good at 0 % CPU
+  inside Core ML's GPU code (`MPSGraphEngine`, waiting on a semaphore), not in yap's. And two replays of
+  one build can differ where Whisper falls back to a higher temperature (ep01 at 0:39: 「いいね!」 in one
+  run, 「おへんにくしておうちてる」 in the next), so compare the cuts' decisions, not only the captions.
 
 ---
 
@@ -462,4 +512,19 @@ Recorded so they aren't re-investigated.
       --input Tests/video/vivant/ep01.wav --replay --srt > /dev/null
 
   # V3, E9 and the others — VocabularySelectionTests, LLMTranslatorTests and the rest of swift test
+  ```
+
+* Round 20 checks:
+
+  ```bash
+  # R17 — live on ep01 at 2×, look for a short fallback fragment ("せん" before round 21)
+  YAP_DEBUG_FILTERS=1 yap listen -l ja-JP --engine whisper --vocabulary Tests/video/vivant/vivant.txt \
+      --input Tests/video/vivant/ep01.wav --input-speed 2 --srt 2> live.err > live.srt
+  grep "Apple's text used" live.err
+
+  # R16, R17 (mechanism) and AS1 — PreviewTextTests and ConversationAssistantTests (swift test)
+
+  # Prompt caching and output length — four calls to OPENCODE_BASE_URL/chat/completions with the same
+  # body, model and x-opencode-session: check usage.prompt_tokens_details.cached_tokens on runs 2–4.
+  # With "max_tokens": 1 and a prefix letter prepended to change (cold) or not (cached), compare times.
   ```

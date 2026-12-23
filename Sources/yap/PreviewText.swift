@@ -17,6 +17,10 @@ struct PreviewText {
     /// The last `settle` waited (see `mayWait`).
     private var waited = false
 
+    /// Final results at least this many seconds apart are separate utterances. Measured on two VIVANT
+    /// clips: those without punctuation between them were 0.48 s apart or more, all of them separate.
+    private static let pauseBetweenFinals = 0.3
+
     /// Takes in a result from Apple's transcriber.
     mutating func update(_ text: AttributedString, isFinal: Bool) {
         if isFinal {
@@ -79,10 +83,21 @@ struct PreviewText {
             // A final result that goes on past `end` without punctuation at the cut is cut mid-sentence.
             // Live, Apple's text at the end of a commit is usually still volatile; in --replay it's all
             // final (BUG.md R15).
-            let finalRunsOn = finalPieces.contains { piece in
-                guard let last = piece.this.last, let next = piece.after.first else { return false }
+            func runsOn(_ this: String, _ after: String) -> Bool {
+                guard let last = this.last, let next = after.first else { return false }
                 return !Self.isPunctuation(last) && !Self.isPunctuation(next)
             }
+            // The cut can also fall between two final results of one sentence (「みま」「せん」, BUG.md R16).
+            // Apple often leaves out the punctuation between two utterances too, but then there's a pause.
+            let finalRunsOn = finalPieces.contains { runsOn($0.this, $0.after) }
+                || zip(finalPieces.indices, finalPieces.indices.dropFirst()).contains { first, second in
+                    guard finalPieces[first].after.isEmpty, finalPieces[second].this.isEmpty,
+                          runsOn(finalPieces[first].this, finalPieces[second].after),
+                          let ended = finals[first].runs.compactMap(\.audioTimeRange).last?.end.seconds,
+                          let resumed = finals[second].runs.compactMap(\.audioTimeRange).first?.start.seconds
+                    else { return false }
+                    return resumed - ended < Self.pauseBetweenFinals
+                }
 
             // Apple's volatile text for this audio, by time estimate
             let characters = Array(volatile.characters)
@@ -160,11 +175,17 @@ struct PreviewText {
                 let lowest = max(volatileConsumed + tail.count, index - 8)
                 let highest = min(characters.count, index + 8)
                 let candidates = lowest <= highest ? Array(lowest...highest) : []
-                if tail.count == 3,
-                   let match = candidates
-                    .filter({ Array(characters[($0 - tail.count)..<$0]) == tail })
-                    .min(by: { abs($0 - index) < abs($1 - index) }) {
-                    index = match
+                if tail.count == 3 {
+                    if let match = candidates
+                        .filter({ Array(characters[($0 - tail.count)..<$0]) == tail })
+                        .min(by: { abs($0 - index) < abs($1 - index) }) {
+                        index = match
+                    } else if volatileConsumed == 0, finalsText.filter({ !Self.isPunctuation($0) }).hasSuffix(String(tail)) {
+                        // Whisper's line ends where Apple's final text does, so the live words are the next
+                        // utterance, which this audio only reaches into. Hiding its start lost 「すみま」 and
+                        // left 「せん」 as a line (BUG.md R17).
+                        return (heard, missingStart.isEmpty ? nil : missingStart + whisperText, false)
+                    }
                 }
                 // Then to punctuation close by, where Apple marks the pause that ended Whisper's sentence
                 let nearby = max(volatileConsumed, index - 3)..<min(characters.count, index + 3)
